@@ -53,7 +53,7 @@ theorem Rules.check_parts {r : Rules} (h : r.WellFormed) :
       ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"]) = [] ∧
     (∀ z ∈ r.zones, z.check r = []) ∧
     nodupCheck "ルール：ゾーンの物理名" (r.zones.map (·.name.id)) = [] ∧
-    r.roleCheck = [] ∧ r.cellsCheck = [] := by
+    r.roleCheck = [] ∧ r.cellsCheck = [] ∧ r.turnCheck = [] := by
   simpa only [WellFormed, check, List.append_eq_nil_iff, List.flatMap_eq_nil_iff, and_assoc] using h
 
 theorem Rules.wf_basic {r : Rules} (h : r.WellFormed) :
@@ -128,6 +128,20 @@ theorem Rules.wf_roles {r : Rules} (h : r.WellFormed) :
   · split at hg
     · assumption
     · simp at hg
+
+/-- 同じ物理名の基本アクションは、同じ定義 -/
+theorem Rules.wf_actions {r : Rules} (h : r.WellFormed) :
+    ∀ a ∈ r.allActions, ∀ b ∈ r.allActions, a.name.id = b.name.id → a = b := by
+  obtain ⟨-, -, -, -, -, -, -, -, -, -, -, -, -, ht⟩ := r.check_parts h
+  simp only [Rules.turnCheck, List.append_eq_nil_iff] at ht
+  obtain ⟨-, hc⟩ := ht
+  split at hc
+  · rename_i hall
+    intro a ha b hb hab
+    have := List.all_eq_true.1 (List.all_eq_true.1 hall a ha) b hb
+    simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, beq_iff_eq] at this
+    exact this.resolve_left (fun hne => hne hab)
+  · simp at hc
 
 theorem Game.check_parts {g : Game} (h : g.WellFormed) :
     g.rules.WellFormed ∧ (g.cards.map (·.name.id)).Nodup ∧ ∀ c ∈ g.cards, c.check g.rules = [] := by

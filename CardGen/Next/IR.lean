@@ -273,6 +273,62 @@ structure Zone where
   cells : List Cell := []
 deriving Repr, DecidableEq, FromJson, ToJson
 
+/-! ## シーケンスと基本アクション（段階 5） -/
+
+/-- 基本アクションのインタラクションと引数の決め方 -/
+inductive BasicKind
+  /-- 手札の、この種類（空ならどれでも）のカードを1枚選び、マスを選んで召喚する。`cost` が `some (cp, pp)` なら、
+  カードのパラメータ `cp` の値を、プレイヤーのパラメータ `pp` から払う（MTG のマナ・コスト） -/
+  | summon (kinds : List String) (cost : Option (String × String) := none)
+  /-- デッキから `n` 枚引く -/
+  | draw (n : Nat)
+  /-- 手札が `limit` 枚を超えていれば、手札を1枚選んで捨てる -/
+  | discardTo (limit : Nat)
+  /-- フィールドの、この種類のタップしていない表側表示のカードを1枚タップして、プレイヤーのパラメータ `param` に
+  `n` を足す（土地のマナ） -/
+  | tapFor (kinds : List String) (param : String) (n : Int)
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 回数の数え方 -/
+inductive Per
+  | turn      -- ターンで数える（同じシーケンスが2回あっても合わせて数える）
+  | sequence  -- そのシーケンスで数える（シーケンスに入るたびに数え直す）
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 回数の上限 -/
+structure Limit where
+  count : Nat
+  per : Per
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- ターンについての発生条件 -/
+inductive TurnCond
+  | always
+  /-- 先攻の最初のターンではない -/
+  | notFirstTurn
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 基本アクション＝インタラクション＋発生条件。同じ物理名の基本アクションは、同じ定義でなければならない
+（メイン1とメイン2に同じ「通常召喚」を置けば、回数はその物理名で合わせて数える） -/
+structure BasicAction where
+  name : Name
+  kind : BasicKind
+  limit : Option Limit := none
+  cond : TurnCond := .always
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- ターンの流れの1つの区切り：シーケンスと、その中の基本アクション -/
+structure Phase where
+  /-- シーケンスの物理名（集合「シーケンス」の要素） -/
+  seq : String
+  /-- シーケンスの始めに必ず行う基本アクション（ドローだけ） -/
+  atStart : List BasicAction := []
+  /-- ターンプレイヤーが任意に行える基本アクション -/
+  actions : List BasicAction := []
+  /-- シーケンスを終える前に満たさなければならない基本アクション（手札の上限まで捨てるだけ） -/
+  atEnd : List BasicAction := []
+deriving Repr, DecidableEq, FromJson, ToJson
+
 /-! ## ルールと全体 -/
 
 /-- ゲームのルール（段階が進むと増える） -/
@@ -287,6 +343,10 @@ structure Rules where
   playerParams : List PlayerParam := []
   /-- ゾーン（1人分） -/
   zones : List Zone := []
+  /-- 初期手札の枚数 -/
+  handSize : Nat := 0
+  /-- 1ターンの流れ（シーケンスの並び。同じシーケンスを2回以上置ける） -/
+  turn : List Phase := []
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- 中間表現の全体 -/
@@ -415,6 +475,47 @@ def Rules.roleCheck (r : Rules) : List String :=
 def Rules.cellsCheck (r : Rules) : List String :=
   (dups r.allCells).map fun c => s!"ルール：マス（{c.col}, {c.row}）が重なっています（相手の側のマスも含む）"
 
+/-- オブジェクトの型のパラメータの物理名すべて -/
+def Rules.cardParams (r : Rules) : List String := r.types.flatMap fun t => t.params.map (·.name.id)
+
+/-- ターンの流れにある、すべての基本アクション -/
+def Rules.allActions (r : Rules) : List BasicAction := r.turn.flatMap fun ph => ph.atStart ++ ph.actions ++ ph.atEnd
+
+def BasicAction.check (r : Rules) (w : String) (a : BasicAction) : List String :=
+  let w := s!"{w}の基本アクション「{a.name.id}」"
+  a.name.check "基本アクション" ++
+  match a.kind with
+  | .summon ks cost => (ks.filter (!r.kinds.contains ·)).map (s!"{w}：カードの種類「{·}」はルールにありません") ++
+    (match cost with
+      | some (cp, pp) =>
+        (if r.cardParams.contains cp then [] else [s!"{w}：パラメータ「{cp}」はどのオブジェクトの型にもありません"]) ++
+        (if r.playerParams.any (·.name.id == pp) then [] else [s!"{w}：プレイヤーのパラメータ「{pp}」はルールにありません"])
+      | none => [])
+  | .tapFor ks pp _ => (ks.filter (!r.kinds.contains ·)).map (s!"{w}：カードの種類「{·}」はルールにありません") ++
+    (if r.playerParams.any (·.name.id == pp) then [] else [s!"{w}：プレイヤーのパラメータ「{pp}」はルールにありません"])
+  | .draw _ | .discardTo _ => []
+
+/-- 必ず行う基本アクションの種類の決まり：始めはドローだけ、終わりは手札の上限まで捨てるだけ -/
+def BasicKind.isDraw : BasicKind → Bool
+  | .draw _ => true
+  | _ => false
+
+def BasicKind.isDiscard : BasicKind → Bool
+  | .discardTo _ => true
+  | _ => false
+
+def Rules.turnCheck (r : Rules) : List String :=
+  (if r.turn.isEmpty then ["ルール：ターンの流れが空です"] else []) ++
+  (if r.handSize ≤ r.deckSize then [] else [s!"ルール：初期手札（{r.handSize}枚）がデッキの枚数より多いです"]) ++
+  r.turn.flatMap (fun ph =>
+    let w := s!"シーケンス「{ph.seq}」"
+    (if r.hasB Builtin.sequence ph.seq then [] else [s!"{w}はルールにありません"]) ++
+    (ph.atStart ++ ph.actions ++ ph.atEnd).flatMap (·.check r w) ++
+    (if ph.atStart.all (·.kind.isDraw) then [] else [s!"{w}：始めに必ず行う基本アクションは、ドローだけです"]) ++
+    (if ph.atEnd.all (·.kind.isDiscard) then [] else [s!"{w}：終わりに必ず行う基本アクションは、手札の上限まで捨てるだけです"])) ++
+  (if r.allActions.all (fun a => r.allActions.all fun b => a.name.id != b.name.id || a == b) then [] else
+    ["ルール：同じ物理名の基本アクションは、同じ定義にしてください"])
+
 def Rules.check (r : Rules) : List String :=
   (if Builtin.minDeckSize ≤ r.deckSize then [] else
     [s!"ルール：デッキの枚数（{r.deckSize}枚）は {Builtin.minDeckSize} 枚以上にしてください"]) ++
@@ -430,10 +531,8 @@ def Rules.check (r : Rules) : List String :=
   r.zones.flatMap (·.check r) ++
   nodupCheck "ルール：ゾーンの物理名" (r.zones.map (·.name.id)) ++
   r.roleCheck ++
-  r.cellsCheck
-
-/-- オブジェクトの型のパラメータの物理名すべて -/
-def Rules.cardParams (r : Rules) : List String := r.types.flatMap fun t => t.params.map (·.name.id)
+  r.cellsCheck ++
+  r.turnCheck
 
 def Selector.check (r : Rules) (w : String) (s : Selector) : List String :=
   (s.kinds.filter (!r.kinds.contains ·)).map (s!"{w}：範囲のカードの種類「{·}」はルールにありません") ++

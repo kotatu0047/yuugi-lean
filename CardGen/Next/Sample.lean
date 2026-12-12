@@ -1,5 +1,5 @@
 import CardGen.Next.WellFormed
-import CardGen.Next.Effect
+import CardGen.Next.Turn
 
 /-!
 # 版 12：見本と検査のテスト
@@ -9,6 +9,16 @@ import CardGen.Next.Effect
 
 namespace CardGen.Next.Sample
 open CardGen.Next Lean
+
+/-- ドローフェイズに1枚引く（先攻の最初のターンは引かない） -/
+def drawOne : BasicAction := { name := ⟨"draw", "ドロー"⟩, kind := .draw 1, cond := .notFirstTurn }
+/-- 通常召喚：1ターンに1回（メイン1とメイン2を合わせて） -/
+def normalSummon : BasicAction :=
+  { name := ⟨"normal-summon", "通常召喚"⟩, kind := .summon [Builtin.unit], limit := some ⟨1, .turn⟩ }
+/-- 魔法・罠カードを置く（回数の制限なし） -/
+def setSpell : BasicAction := { name := ⟨"set-spell", "魔法・罠を置く"⟩, kind := .summon ["spell", "trap"] }
+/-- エンドフェイズの手札の上限 -/
+def handLimit : BasicAction := { name := ⟨"hand-limit", "手札の上限"⟩, kind := .discardTo 6 }
 
 def rules : Rules :=
   { enums := [
@@ -35,7 +45,15 @@ def rules : Rules :=
       { name := ⟨"deck-zone", "デッキゾーン"⟩, count := 1, capacity := .many, role := .deck, onField := false,
         admits := [Builtin.unit, "spell", "trap"] },
       { name := ⟨"graveyard", "墓地"⟩, count := 1, capacity := .many, role := .grave, onField := false,
-        admits := [Builtin.unit, "spell", "trap"] }] }
+        admits := [Builtin.unit, "spell", "trap"] }],
+    handSize := 5,
+    turn := [
+      { seq := Builtin.draw, atStart := [drawOne] },
+      { seq := "standby" },
+      { seq := Builtin.main, actions := [normalSummon, setSpell] },
+      { seq := Builtin.battle },
+      { seq := Builtin.main, actions := [normalSummon, setSpell] },
+      { seq := Builtin.«end», atEnd := [handLimit] }] }
 
 def darkMagician : Card :=
   { name := ⟨"dark-magician", "ブラック・マジシャン"⟩, type := "monster-card",
@@ -88,7 +106,7 @@ def game : Game :=
   ["ルール：集合「card-kind」に必ずある要素「unit」がありません",
    "オブジェクトの型「monster-card」：カードの種類「unit」は集合「card-kind」にありません"]
 -- シーケンスの集合がない
-#guard ({ rules with enums := rules.enums.filter (·.name.id != Builtin.sequence) }).check.length == 4
+#guard ({ rules with enums := rules.enums.filter (·.name.id != Builtin.sequence), turn := [] }).check.length == 5
 -- 要素の物理名の重複と、空の表示名
 #guard ({ rules with enums := rules.enums ++ [({ name := ⟨"x", ""⟩, values := [.ofId "a", .ofId "a"] } : Enum)] }).check ==
   ["集合「x」の表示名が空です", "集合「x」の要素の物理名が重複しています：a"]
@@ -207,5 +225,41 @@ def gHand : State := Op.applyAll [.draw true, .draw true] g0
 #guard actsOK rules { p := true } (acts extraSummon) [.summon true darkMagician 0 0 true] gHand == true
 #guard actsOK rules { p := true } (acts extraSummon) [.summon true thunderbolt 1 0 true] gHand == false
 #guard (resolveActs rules { p := true } (acts extraSummon) [.summon true darkMagician 0 0 true] gHand true).field.length == 1
+
+/-! ## ターンのある対戦 -/
+
+-- 同じ物理名の基本アクションが違う定義なら誤り
+def summonTwice : BasicAction := { normalSummon with limit := some ⟨2, .turn⟩ }
+#guard ({ rules with turn := rules.turn ++ [({ seq := Builtin.main, actions := [summonTwice] } : Phase)] }).check ==
+  ["ルール：同じ物理名の基本アクションは、同じ定義にしてください"]
+-- 終わりに必ず行う基本アクションに、ドローは置けない
+#guard ({ rules with turn := [({ seq := Builtin.«end», atEnd := [drawOne] } : Phase)] }).check ==
+  ["シーケンス「end」：終わりに必ず行う基本アクションは、手札の上限まで捨てるだけです"]
+
+/-- デッキ：ブラック・マジシャン2枚とサンダーボルト1枚を4回くり返した12枚 -/
+def deck12 : List Card := (List.replicate 4 [darkMagician, darkMagician, thunderbolt]).flatten
+def m0 : Match := Match.start rules (fun _ => deck12) true
+
+-- 先攻の最初のターンは引かない：手札5枚
+#guard (m0.g true).hand.length == 5 && (m0.g false).hand.length == 5
+-- メインまで進み、通常召喚を1回。2回目はできない
+def toMain (m : Match) : Option Match := (m.step? rules .advance).bind (·.step? rules .advance)
+def m1 : Option Match := (toMain m0).bind (·.step? rules (.basic 0 (some (.summon true darkMagician 0 0 true))))
+#guard (m1.map fun m => (m.g true).field.length) == some 1
+#guard ((m1.bind (·.step? rules (.basic 0 (some (.summon true darkMagician 0 1 true))))).isNone)
+-- 魔法・罠を置くのは何回でも
+#guard ((m1.bind (·.step? rules (.basic 1 (some (.summon true thunderbolt 1 0 false))))).map fun m => (m.g true).field.length) == some 2
+-- メイン2でも、通常召喚はターンで数えるのでできない
+def m2 : Option Match := m1.bind fun m => (m.step? rules .advance).bind (·.step? rules .advance)
+#guard (m2.map (·.turn.phase)) == some 4
+#guard ((m2.bind (·.step? rules (.basic 0 (some (.summon true darkMagician 0 1 true))))).isNone)
+-- ターンを終えると、相手のターン。相手は最初のシーケンス（ドロー）で1枚引く
+def m3 : Option Match := m2.bind fun m => (m.step? rules .advance)
+#guard (m3.map (·.turn.phase)) == some 5
+def m4 : Option Match := m3.bind fun m => (m.step? rules .advance)
+#guard (m4.map fun m => (m.turn.tp, m.turn.count, m.turn.phase, (m.g false).hand.length)) == some (false, 2, 0, 6)
+-- 優先権を持たないプレイヤーは進められない。両者がパスすると、ターンプレイヤーに戻る
+#guard ((m4.bind (·.step? rules .pass)).bind (·.step? rules .advance)).isNone
+#guard ((m4.bind (·.step? rules .pass)).bind (·.step? rules .pass)).map (·.turn.prio) == some false
 
 end CardGen.Next.Sample
