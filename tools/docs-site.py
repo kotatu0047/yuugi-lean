@@ -24,6 +24,7 @@ PAGES = {
     "unity/CardGenEditor/README.md": "unity.md",
     "4すくみ考察.md": "4すくみ考察.md",
     "アイデア.md": "アイデア.md",
+    "ルール設計メモ.md": "ルール設計メモ.md",
     "会話記録.md": "会話記録.md",
 }
 
