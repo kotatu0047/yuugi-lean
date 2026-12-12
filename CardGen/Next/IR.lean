@@ -212,6 +212,18 @@ inductive Event
   | attackDeclared (sel : Selector)
 deriving Repr, DecidableEq, FromJson, ToJson
 
+/-- 常在効果の修正（段階 6）。どれも、効果を持つカードの持ち主から見る -/
+inductive Mod
+  /-- 範囲のカードのパラメータ `param` に `n` を足す（例：自分のユニットの攻撃力 +500） -/
+  | addParam (sel : Selector) (param : String) (n : Int)
+  /-- 範囲のカードの効果を無効にする -/
+  | negate (sel : Selector)
+  /-- `who` は、基本アクション `action`（物理名）を行えない（例：相手は攻撃できない） -/
+  | forbidAction (who : Who) (action : String)
+  /-- `who` は、範囲のカードの効果を発動できない（例：相手は魔法カードを発動できない） -/
+  | forbidActivate (who : Who) (sel : Selector)
+deriving Repr, DecidableEq, FromJson, ToJson
+
 /-- カードの効果。発動条件・コスト・効果解決時の動作（インタラクションと引数の決め方の列）を持つ -/
 inductive Effect
   /-- 発動する効果。`when` があれば、その出来事が起きているときにだけ発動できる（今は攻撃の宣言だけ。
@@ -219,6 +231,8 @@ inductive Effect
   | activated (when : Option Event) (cost : List Act) (acts : List Act)
   /-- 誘発する効果。`optional` なら持ち主は行わないことも選べる（「〜できる」） -/
   | triggered (on : Event) (optional : Bool) (cost : List Act) (acts : List Act)
+  /-- 常在効果：表側表示でフィールドにあり、無効になっていない間、修正 `mod` が働き続ける -/
+  | continuous (mod : Mod)
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- カード（オブジェクトの型を満たすオブジェクト） -/
@@ -593,6 +607,14 @@ def Effect.check (r : Rules) (w : String) : Effect → List String
     e.check r w ++ (cost ++ acts).flatMap (·.check r w) ++
     (if (cost.filter Act.targets).isEmpty then [] else [s!"{w}：コストでは対象を選べません"]) ++
     (if (acts.filter Act.targets).length ≤ 1 then [] else [s!"{w}：対象を選ぶ範囲は、1つの効果に1つまでです"])
+  | .continuous m =>
+    let noTarget (sel : Selector) := if sel.target then [s!"{w}：常在効果では対象を選べません"] else []
+    match m with
+    | .addParam sel id _ => sel.check r w ++ noTarget sel ++
+      (if r.cardParams.contains id then [] else [s!"{w}：パラメータ「{id}」はどのオブジェクトの型にもありません"])
+    | .negate sel | .forbidActivate _ sel => sel.check r w ++ noTarget sel
+    | .forbidAction _ id =>
+      if r.allActions.any (·.name.id == id) then [] else [s!"{w}：基本アクション「{id}」はルールにありません"]
 
 /-- カードの検査：型があり、型の集合とパラメータの値を、型に書いた順に持つ -/
 def Card.check (r : Rules) (c : Card) : List String :=
@@ -609,12 +631,64 @@ def Card.check (r : Rules) (c : Card) : List String :=
       [s!"{w}：パラメータの値は、型「{t.name.id}」のパラメータ（{"・".intercalate (t.params.map (·.name.id))}）を順に持ちます"]) ++
     c.effects.flatMap (·.check r w)
 
+/-! ## 無効の関係の循環（段階 6） -/
+
+/-- カードの常在効果の修正 -/
+def Card.mods (c : Card) : List Mod := c.effects.filterMap fun
+  | .continuous m => some m
+  | _ => none
+
+def Mod.negSel? : Mod → Option Selector
+  | .negate s => some s
+  | _ => none
+
+/-- 範囲が、カードの種類・型・集合の値だけを見て、カード `c` に合いうるか（陣営や表示形式などは見ない） -/
+def Selector.mayMatch (r : Rules) (s : Selector) (c : Card) : Bool :=
+  (s.kinds.isEmpty || s.kinds.contains (((r.typeOf? c).map (·.kind)).getD "")) &&
+    (s.types.isEmpty || s.types.contains c.type) && s.values.all c.values.contains
+
+/-- カード `c` が、カード `d` の効果を無効にしうる -/
+def mayNegate (r : Rules) (c d : Card) : Bool :=
+  c.mods.any fun m => match m.negSel? with
+    | some s => s.mayMatch r d
+    | none => false
+
+/-- 順位付け：`c` が `d` を無効にしうるなら、`c` の順位は `d` より小さい -/
+def negRankOK (r : Rules) (cards : List Card) (rank : Card → Nat) : Bool :=
+  cards.all fun c => cards.all fun d => !mayNegate r c d || decide (rank c < rank d)
+
+/-- 無効にしうる関係の深さ（`k` 段まで） -/
+def negDepth (r : Rules) (cards : List Card) : Nat → List Nat
+  | 0 => cards.map fun _ => 0
+  | k + 1 =>
+    let d := negDepth r cards k
+    cards.map fun c => (cards.zip d).foldl (fun acc x => if mayNegate r x.1 c then max acc (x.2 + 1) else acc) 0
+
+/-- 深さから作る順位 -/
+def negRankFn (cards : List Card) (d : List Nat) (c : Card) : Nat :=
+  (((cards.zip d).find? (·.1 == c)).map (·.2)).getD 0
+
+/-- カードの集まりの順位（関係に循環がなければ、`negRankOK` を満たす） -/
+def negRank (r : Rules) (cards : List Card) : Card → Nat :=
+  negRankFn cards (negDepth r cards (cards.length + 1))
+
+/-- 順位付けに合わない関係を持つカード -/
+def negBad (r : Rules) (cards : List Card) : List Card :=
+  let rank := negRank r cards
+  cards.filter fun c => cards.any fun d => mayNegate r c d && !decide (rank c < rank d)
+
+/-- 無効の関係に循環がないことの検査 -/
+def negCheck (r : Rules) (cards : List Card) : List String :=
+  if negRankOK r cards (negRank r cards) then [] else
+    [s!"無効の関係に循環があります（{"・".intercalate (negBad r cards |>.map (·.name.id))}）"]
+
 def Game.check (g : Game) : List String :=
   (if g.version = currentVersion then [] else
     [s!"中間表現の版 {g.version} には対応していません（対応は {currentVersion}）"]) ++
   g.rules.check ++
   nodupCheck "カードの物理名" (g.cards.map (·.name.id)) ++
-  g.cards.flatMap (·.check g.rules)
+  g.cards.flatMap (·.check g.rules) ++
+  negCheck g.rules g.cards
 
 /-- 形式の検査を通ったルール -/
 def Rules.WellFormed (r : Rules) : Prop := r.check = []

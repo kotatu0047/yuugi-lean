@@ -356,4 +356,75 @@ def mMirror : Option Match := play rules mc toMirror
   (fun m => ((m.g true).field.length, (m.g false).params, (m.g false).field.length, (m.g false).grave.length,
     m.turn.attack.isNone)) == some (0, [⟨"life", 8000⟩], 0, 1, true)
 
+/-! ## 常在効果 -/
+
+/-- 自分のモンスターの攻撃力 +500 -/
+def commander : Card :=
+  { name := ⟨"commander", "指揮官もどき"⟩, type := "monster-card",
+    values := [⟨"attribute", "light"⟩, ⟨"race", "warrior"⟩],
+    params := [⟨"level", 3⟩, ⟨"attack-power", 1000⟩, ⟨"defense-power", 1000⟩],
+    effects := [.continuous (.addParam { kinds := [Builtin.unit], side := .self } "attack-power" 500)] }
+
+/-- 相手の魔法カードの効果を無効にする -/
+def silencer : Card :=
+  { name := ⟨"silencer", "魔封じもどき"⟩, type := "monster-card",
+    values := [⟨"attribute", "dark"⟩, ⟨"race", "spellcaster"⟩],
+    params := [⟨"level", 4⟩, ⟨"attack-power", 1500⟩, ⟨"defense-power", 1000⟩],
+    effects := [.continuous (.negate { types := ["magic-card"], side := .opp })] }
+
+/-- 相手は攻撃できない -/
+def gatekeeper : Card :=
+  { name := ⟨"gatekeeper", "門番もどき"⟩, type := "monster-card",
+    values := [⟨"attribute", "light"⟩, ⟨"race", "warrior"⟩],
+    params := [⟨"level", 4⟩, ⟨"attack-power", 0⟩, ⟨"defense-power", 2000⟩],
+    effects := [.continuous (.forbidAction .opp "attack")] }
+
+/-- 相手は魔法カードを発動できない -/
+def lock : Card :=
+  { name := ⟨"lock", "封印もどき"⟩, type := "trap-card",
+    effects := [.continuous (.forbidActivate .opp { types := ["magic-card"] })] }
+
+def game6 : Game := { game with cards := game.cards ++ [commander, silencer, gatekeeper, lock] }
+#guard game6.check = []
+
+-- 無効の関係に循環があるゲームは、形式の検査で止める（全部封じが2枚あると、互いに無効にしあう）
+def silencerAll : Card :=
+  { silencer with name := ⟨"silencer-all", "全部封じ"⟩, effects := [.continuous (.negate { kinds := [Builtin.unit], side := .opp })] }
+#guard ({ game with cards := [silencerAll] }).check == ["無効の関係に循環があります（silencer-all）"]
+-- 魔法カードしか無効にしないモンスターは、モンスターどうしで循環しない
+#guard (negCheck rules [silencer, commander, thunderbolt]).isEmpty
+
+def ps (field : List Slot) : PState := { deck := [], hand := [], grave := [], field, params := [⟨"life", 8000⟩] }
+def up (zone : Nat) (c : Card) : Slot := { zone, cell := 0, card := c, faceUp := true }
+
+-- 加算：指揮官もどきとブラック・マジシャン（自分自身にも働く）。相手のモンスターには働かない
+def gBoost : State := State.of (ps [up 0 commander, up 0 darkMagician]) (ps [up 0 darkMagician])
+#guard ((effState rules gBoost true).field.map rules.atkOf) == [1500, 3000]
+#guard ((effState rules gBoost false).field.map rules.atkOf) == [2500]
+-- 戦闘も加算した値で行う：攻撃力 3000 のブラック・マジシャンが、相手の 2500 を破壊して 500 のダメージ
+def mBoost : Match := { g := gBoost, turn := { tp := true, prio := true, count := 3, phase := 3 } }
+#guard (play rules mBoost [.attack 0 1 (some 0), .pass, .pass]).map
+  (fun m => ((m.g true).field.length, (m.g false).field.length, (m.g false).params)) == some (2, 0, [⟨"life", 7500⟩])
+
+-- 無効化：魔封じもどきがいると、相手の伏せた火あぶりの刑は無効で、発動できない
+def gNeg : State := State.of (ps [up 0 silencer]) (ps [{ zone := 1, cell := 0, card := hinotama, faceUp := false }])
+#guard negStatus rules gNeg == [true, false]
+#guard gNeg.negatedAt rules false 0
+def mNeg (g : State) : Match := { g, turn := { tp := false, prio := false, count := 2, phase := 2 } }
+#guard ((mNeg gNeg).step? rules (.activate false 0 0 none [] [])).isNone
+#guard ((mNeg (State.of (ps []) (gNeg false))).step? rules (.activate false 0 0 none [] [])).isSome
+-- 無効化したカードが無効にされると、無効化は働かない（全部封じは、魔封じもどきを無効にする）
+def gNeg2 : State := State.of (ps [up 0 silencer]) (ps [up 0 silencerAll, { zone := 1, cell := 0, card := hinotama, faceUp := false }])
+#guard negStatus rules gNeg2 == [false, true, true]
+
+-- 禁止：門番もどきがいると、相手は攻撃できない
+def mGate (c : Card) : Match :=
+  { g := State.of (ps [up 0 darkMagician]) (ps [up 0 c]), turn := { tp := true, prio := true, count := 3, phase := 3 } }
+#guard ((mGate gatekeeper).step? rules (.attack 0 0 (some 0))).isNone
+#guard ((mGate commander).step? rules (.attack 0 0 (some 0))).isSome
+-- 禁止：封印もどきが表側表示なら、相手は魔法カードを発動できない
+#guard ((mNeg (State.of (ps [up 1 lock]) (gNeg false))).step? rules (.activate false 0 0 none [] [])).isNone
+#guard ((mNeg (State.of (ps [{ up 1 lock with faceUp := false }]) (gNeg false))).step? rules
+  (.activate false 0 0 none [] [])).isSome
+
 end CardGen.Next.Sample

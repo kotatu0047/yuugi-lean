@@ -144,16 +144,25 @@ theorem Rules.wf_actions {r : Rules} (h : r.WellFormed) :
   · simp at hc
 
 theorem Game.check_parts {g : Game} (h : g.WellFormed) :
-    g.rules.WellFormed ∧ (g.cards.map (·.name.id)).Nodup ∧ ∀ c ∈ g.cards, c.check g.rules = [] := by
+    g.rules.WellFormed ∧ (g.cards.map (·.name.id)).Nodup ∧ (∀ c ∈ g.cards, c.check g.rules = []) ∧
+      negRankOK g.rules g.cards (negRank g.rules g.cards) = true := by
   simp only [WellFormed, check, List.append_eq_nil_iff, List.flatMap_eq_nil_iff] at h
-  obtain ⟨⟨⟨-, hr⟩, hn⟩, hc⟩ := h
-  exact ⟨hr, nodupCheck_eq_nil hn, hc⟩
+  obtain ⟨⟨⟨⟨-, hr⟩, hn⟩, hc⟩, hneg⟩ := h
+  refine ⟨hr, nodupCheck_eq_nil hn, hc, ?_⟩
+  unfold negCheck at hneg
+  split at hneg
+  · assumption
+  · simp at hneg
+
+/-- 形式の検査を通ったゲームでは、カードの無効の関係に順位付けがある -/
+theorem Game.wf_negRank {g : Game} (h : g.WellFormed) : negRankOK g.rules g.cards (negRank g.rules g.cards) = true :=
+  (g.check_parts h).2.2.2
 
 theorem Game.wf_card {g : Game} (h : g.WellFormed) {c : Card} (hc : c ∈ g.cards) :
     ∃ t, g.rules.typeOf? c = some t ∧ t ∈ g.rules.types ∧ c.name.id ≠ "" ∧
       c.values.map (·.enum) = t.enums ∧ (∀ v ∈ c.values, g.rules.Has v.enum v.value) ∧
       c.params.map (·.param) = t.params.map (·.name.id) := by
-  have := (g.check_parts h).2.2 c hc
+  have := (g.check_parts h).2.2.1 c hc
   simp only [Card.check, List.append_eq_nil_iff] at this
   obtain ⟨hname, hrest⟩ := this
   cases ht : g.rules.typeOf? c with

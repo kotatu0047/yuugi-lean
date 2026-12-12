@@ -1,4 +1,4 @@
-import CardGen.Next.Combat
+import CardGen.Next.Continuous
 import CardGen.Next.WellFormed
 
 /-!
@@ -240,7 +240,8 @@ def cardTriggers (r : Rules) (g : State) (evs : List Ev) (q : PlayerId) (c : Car
 def triggersFor (r : Rules) (g : State) (tp : PlayerId) (evs : List Ev) : List Pending :=
   if evs.isEmpty then [] else
   [tp, !tp].flatMap fun q =>
-    let here := ((g q).field.filter (·.faceUp)).map fun sl => (sl.card, some sl.key)
+    let here := ((g q).field.zipIdx.filter fun x => x.1.faceUp && !g.negatedAt r q x.2).map
+      fun x => (x.1.card, some x.1.key)
     let gone := evs.filterMap fun
       | .sentToGrave q' sl => if q' == q then some (sl.card, some sl.key) else none
       | _ => none
@@ -288,7 +289,7 @@ def Match.basic? (r : Rules) (m : Match) (i : Nat) (o : Option Op) : Option Matc
   match m.action? r i with
   | none => none
   | some a =>
-    if m.turn.canUse a then
+    if m.turn.canUse a && !m.g.forbidsAction r m.turn.tp a.name.id then
       match a.kind.ops? r m.g m.turn.tp o with
       | some os =>
         let x := Op.applyAllEv r os m.g
@@ -305,7 +306,7 @@ def Match.attackTargetOK (r : Rules) (m : Match) : Option Nat → Bool
 def Match.declare? (r : Rules) (m : Match) (i k : Nat) (t : Option Nat) : Option Match :=
   match m.action? r i, (m.g m.turn.tp).field[k]? with
   | some a, some sl =>
-    if a.kind == .attack && m.turn.canUse a && r.isUnit sl && sl.faceUp && !m.turn.attacked.contains sl.key &&
+    if a.kind == .attack && m.turn.canUse a && !m.g.forbidsAction r m.turn.tp a.name.id && r.isUnit sl && sl.faceUp && !m.turn.attacked.contains sl.key &&
         (!r.attackTaps || !sl.tapped) && m.attackTargetOK r t then
       let tk := t.bind fun j => ((m.g (!m.turn.tp)).field[j]?).map Slot.key
       let tu : TurnInfo := { m.turn.use a with attacked := sl.key :: m.turn.attacked, attack := some ⟨sl.key, tk, false⟩ }
@@ -316,19 +317,19 @@ def Match.declare? (r : Rules) (m : Match) (i k : Nat) (t : Option Nat) : Option
 
 /-- 遊戯王式の攻撃の結果の盤面と出来事 -/
 def Match.duelResult (r : Rules) (m : Match) (atk : Attack) : State × List Ev :=
-  match locate (m.g m.turn.tp).field atk.attacker with
+  match locate (effState r m.g m.turn.tp).field atk.attacker with
   | none => (m.g, [])
   | some (k, sl) =>
     match atk.target with
     | none => Op.applyAllEv r (duelOps r m.turn.tp k sl none) m.g
     | some tk =>
-      match locate (m.g (!m.turn.tp)).field tk with
+      match locate (effState r m.g (!m.turn.tp)).field tk with
       | none => (m.g, [])
       | some jt => Op.applyAllEv r (duelOps r m.turn.tp k sl (some jt)) m.g
 
 /-- 状態の確認をして、出来事を加える -/
 def sweepEv (r : Rules) (x : State × List Ev) : State × List Ev :=
-  let y := Op.applyAllEv r (sweepOps r x.1) x.1
+  let y := Op.applyAllEv r (sweepOps r (effState r x.1)) x.1
   (y.1, x.2 ++ y.2)
 
 /-- スタックの一番上を解決する -/
@@ -338,8 +339,11 @@ def Match.resolveTop (r : Rules) (m : Match) (it : StackItem) (rest : List Stack
   | none => { m with turn := t }
   | some (_, _, acts) =>
     let src := srcFor r m.g it.p (some it.key) it.target
+    let live := match src.self with
+      | some (q, k) => !m.g.negatedAt r q k
+      | none => true
     let picks := if actsOK r src acts it.picks m.g then it.picks else []
-    let x := resolveActsEv r src acts picks m.g
+    let x := if live then resolveActsEv r src acts picks m.g else (m.g, [])
     let consumed := ((r.typeOf? it.card).map (·.consumed)).getD false
     let y : State × List Ev :=
       match consumed, locate (x.1 it.p).field it.key with
@@ -374,7 +378,8 @@ def Match.block? (r : Rules) (m : Match) (js : List Nat) : Option Match :=
   match m.turn.attack with
   | some atk =>
     if atk.blockStep && m.turn.prio == !m.turn.tp && js.Nodup then
-      match locate (m.g m.turn.tp).field atk.attacker, js.mapM fun j => ((m.g (!m.turn.tp)).field[j]?).map (j, ·) with
+      match locate (effState r m.g m.turn.tp).field atk.attacker,
+          js.mapM fun j => ((effState r m.g (!m.turn.tp)).field[j]?).map (j, ·) with
       | some (k, sl), some bs =>
         if bs.all (fun x => r.isUnit x.2 && (!r.attackTaps || !x.2.tapped)) then
           let t : TurnInfo := { m.turn with attack := none, prio := m.turn.tp, passed := false }
@@ -438,7 +443,7 @@ def Match.canActivate (r : Rules) (m : Match) (p : PlayerId) (k : Nat) (sl : Slo
     (((r.typeOf? sl.card).map (·.anytime)).getD false ||
       (p == m.turn.tp && m.turn.attack.isNone && m.turn.stack.isEmpty)) &&
     m.whenOK r (actSrc r p k sl target) w && targetOK r m.g (actSrc r p k sl target) acts &&
-    actsOK r (actSrc r p k sl target) cs cost m.g
+    actsOK r (actSrc r p k sl target) cs cost m.g && !m.g.negatedAt r p k && !m.g.forbidsActivate r p k sl
 
 /-- 効果の発動：コストを払い、スタックに積む -/
 def Match.activate? (r : Rules) (m : Match) (p : PlayerId) (k e : Nat) (target : Option (PlayerId × Nat))
@@ -666,7 +671,8 @@ theorem Match.basic?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {i : Na
     split at h
     · cases h
       refine Good.finish ⟨by rw [Op.applyAllEv_fst]; exact Op.applyAll_flows _ _, fun ⟨hu, hat, hp⟩ => ?_⟩
-      exact ⟨hu.use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hc) _ rfl rfl, hat, hp⟩
+      simp only [Bool.and_eq_true] at hc
+      exact ⟨hu.use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hc.1) _ rfl rfl, hat, hp⟩
     · simp at h
   · simp at h
 
@@ -679,12 +685,18 @@ theorem Match.declare?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {i k 
     · rename_i hc
       cases h
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
-      obtain ⟨⟨⟨⟨⟨⟨-, hcan⟩, -⟩, -⟩, hnot⟩, -⟩, -⟩ := hc
+      obtain ⟨⟨⟨⟨⟨⟨⟨-, hcan⟩, -⟩, -⟩, -⟩, hnot⟩, -⟩, -⟩ := hc
       refine Good.finish ⟨Op.applyAll_flows _ _, fun ⟨hu, hat, hp⟩ => ?_⟩
       refine ⟨hu.use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hcan) _ rfl rfl, ?_, hp⟩
       exact List.nodup_cons.2 ⟨by simpa using hnot, hat⟩
     · simp at h
   · simp at h
+
+theorem flows_ite_ev {g : State} (c : Bool) {x : State × List Ev} (h : Flows g x.1) :
+    Flows g (if c then x else (g, [])).1 := by
+  cases c
+  · exact Flows.refl _
+  · exact h
 
 theorem Match.resolveTop_good (r : Rules) (m : Match) (it : StackItem) (rest : List StackItem) :
     Good r m (m.resolveTop r it rest) := by
@@ -694,9 +706,12 @@ theorem Match.resolveTop_good (r : Rules) (m : Match) (it : StackItem) (rest : L
   · refine Good.finish (Good.same ?_ rfl rfl rfl (fun _ h => h))
     refine Flows.trans ?_ (sweepEv_flows r _)
     rename_i acts _
-    have h0 := resolveActs_flows r (srcFor r m.g it.p (some it.key) it.target) acts
+    have h1 := resolveActs_flows r (srcFor r m.g it.p (some it.key) it.target) acts
       (if actsOK r (srcFor r m.g it.p (some it.key) it.target) acts it.picks m.g then it.picks else []) m.g
-    rw [← resolveActsEv_fst] at h0
+    rw [← resolveActsEv_fst] at h1
+    have h0 := flows_ite_ev (match (srcFor r m.g it.p (some it.key) it.target).self with
+      | some (q, k) => !State.negatedAt r m.g q k
+      | none => true) h1
     split
     · simp only [Op.applyAllEv_fst]
       exact h0.trans (Op.applyAll_flows _ _)
@@ -903,7 +918,7 @@ theorem Match.activate_prio {r : Rules} {m m' : Match} {p : PlayerId} {k e : Nat
   split at h
   · rename_i hc
     simp only [canActivate, Bool.and_eq_true, beq_iff_eq] at hc
-    exact hc.1.1.1.1
+    exact hc.1.1.1.1.1.1
   · simp at h
 
 theorem TurnInfo.open_prio {t : TurnInfo} (h : t.open = true) : t.prio = t.tp := by
@@ -919,7 +934,7 @@ theorem Match.basic_prio {r : Rules} {m m' : Match} {i : Nat} {o : Option Op}
   split at h
   · rename_i hc
     simp only [TurnInfo.canUse, Bool.and_eq_true] at hc
-    exact TurnInfo.open_prio hc.1.1
+    exact TurnInfo.open_prio hc.1.1.1
   · simp at h
 
 theorem Match.advance_prio {r : Rules} {m m' : Match} (h : m.step? r .advance = some m') :
