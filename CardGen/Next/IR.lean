@@ -1,0 +1,284 @@
+import Lean.Data.Json
+
+/-!
+# 版 12 の中間表現
+
+`ルール設計メモ.md` の体系を、今の版（`CardGen/IR.lean` の版 11）と並べて作る（`実装計画.md`）。
+段階ごとに定義を足していく。今あるのは段階 1・2 の分：
+
+**段階 1：名前の層と必須の集合**
+- 名前は、物理名（中間表現と証明で使う、変わらない名前）と表示名（UI とカードに出す名前）を持つ
+- ユーザーは任意の集合（C# の enum）を何個でも作れる。集合も要素も名前を持つ
+- 必ずある集合と要素：「カードの種類」（要素「ユニット」）と「シーケンス」（要素「ドロー・メイン・バトル・エンド」）。
+  ユーザーは表示名を変えられる（例：ユニットを「モンスター」「クリーチャー」と表示する）が、物理名は変えられない
+- デッキの枚数 N は 10 以上
+
+**段階 2：オブジェクトの型とパラメータ**
+- オブジェクトの型は、カードの種類（1つ）・カードの種類以外の集合・整数のパラメータを持つ（効果は段階 4）
+- ユニットの型は、「攻撃力」「守備力」の役割のパラメータをちょうど1つずつ持つ（物理名・表示名は自由）
+- プレイヤーも整数のパラメータを持てる（例：ライフ・マナ）。「ライフ」の役割のパラメータは多くても1つ
+- カード（当面、オブジェクトはカードだけ）は、型の集合の値と、型のパラメータの値を、型に書いた順に持つ
+
+形式の検査 `Game.check` は、問題をすべて日本語で返す。空なら上の決まりを満たす（`CardGen/Next/WellFormed.lean`）。
+-/
+
+namespace CardGen.Next
+open Lean
+
+/-- 版 12 -/
+def currentVersion : Nat := 12
+
+/-! ## 名前と集合 -/
+
+/-- 物理名と表示名。表示名の既定値は物理名（エディタが入れる） -/
+structure Name where
+  /-- 物理名 -/
+  id : String
+  /-- 表示名 -/
+  label : String
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 表示名を物理名と同じにした名前 -/
+def Name.ofId (id : String) : Name := ⟨id, id⟩
+
+/-- ユーザーが作る集合（C# の enum）。要素から直和型ができる -/
+structure Enum where
+  name : Name
+  values : List Name
+deriving Repr, DecidableEq, FromJson, ToJson
+
+namespace Builtin
+/-- 集合「カードの種類」 -/
+def cardKind : String := "card-kind"
+/-- カードの種類の要素「ユニット」（遊戯王のモンスター、MTG のクリーチャー） -/
+def unit : String := "unit"
+/-- 集合「シーケンス」（遊戯王のフェイズ） -/
+def sequence : String := "sequence"
+def draw : String := "draw"
+def main : String := "main"
+def battle : String := "battle"
+def «end» : String := "end"
+
+/-- 必ずある（集合, 要素）の組 -/
+def required : List (String × String) :=
+  [(cardKind, unit), (sequence, draw), (sequence, main), (sequence, battle), (sequence, «end»)]
+
+/-- デッキの枚数の下限 -/
+def minDeckSize : Nat := 10
+end Builtin
+
+/-! ## オブジェクトの型とパラメータ -/
+
+/-- オブジェクトのパラメータの役割。対戦の決まりが使うパラメータを示す -/
+inductive ParamRole
+  | plain    -- 役割なし
+  | attack   -- 攻撃力（ユニットの型だけ）
+  | defense  -- 守備力（ユニットの型だけ）
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- オブジェクトのパラメータの定義（値は整数） -/
+structure ParamDef where
+  name : Name
+  role : ParamRole := .plain
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- オブジェクトの型（例：magic-card：魔法カード） -/
+structure ObjectType where
+  name : Name
+  /-- カードの種類（集合「カードの種類」の要素の物理名） -/
+  kind : String
+  /-- カードの種類以外に持つ集合（物理名。例：属性・種族） -/
+  enums : List String := []
+  params : List ParamDef := []
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- プレイヤーのパラメータの役割 -/
+inductive PlayerRole
+  | plain  -- 役割なし（例：マナ）
+  | life   -- ライフ（0 になったら対戦が終わる）
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- プレイヤーのパラメータの定義（値は整数） -/
+structure PlayerParam where
+  name : Name
+  /-- 対戦の始めの値 -/
+  init : Int
+  role : PlayerRole := .plain
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- カードが持つ、集合の値 -/
+structure EnumValue where
+  /-- 集合の物理名 -/
+  enum : String
+  /-- 要素の物理名 -/
+  value : String
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- カードが持つ、パラメータの値 -/
+structure ParamValue where
+  /-- パラメータの物理名 -/
+  param : String
+  value : Int
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- カード（オブジェクトの型を満たすオブジェクト） -/
+structure Card where
+  name : Name
+  /-- オブジェクトの型の物理名 -/
+  type : String
+  /-- 型の `enums` の値（型に書いた順） -/
+  values : List EnumValue := []
+  /-- 型の `params` の値（型に書いた順） -/
+  params : List ParamValue := []
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-! ## ルールと全体 -/
+
+/-- ゲームのルール（段階が進むと増える） -/
+structure Rules where
+  /-- ユーザーが作る集合（必ずある集合も含む） -/
+  enums : List Enum
+  /-- 1人あたりのデッキの枚数 N -/
+  deckSize : Nat
+  /-- オブジェクトの型 -/
+  types : List ObjectType := []
+  /-- プレイヤーのパラメータ -/
+  playerParams : List PlayerParam := []
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 中間表現の全体 -/
+structure Game where
+  version : Nat
+  rules : Rules
+  cards : List Card
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-! ## 引く関数 -/
+
+/-- ルールに、物理名 `e` の集合があり、その要素に物理名 `v` がある -/
+def Rules.Has (r : Rules) (e v : String) : Prop :=
+  ∃ x ∈ r.enums, x.name.id = e ∧ ∃ y ∈ x.values, y.id = v
+
+def Rules.hasB (r : Rules) (e v : String) : Bool :=
+  r.enums.any fun x => x.name.id == e && x.values.any (·.id == v)
+
+theorem Rules.hasB_iff (r : Rules) (e v : String) : r.hasB e v = true ↔ r.Has e v := by
+  simp [hasB, Has]
+
+/-- 物理名 `id` のオブジェクトの型 -/
+def Rules.type? (r : Rules) (id : String) : Option ObjectType := r.types.find? (·.name.id == id)
+
+/-- カードの型 -/
+def Rules.typeOf? (r : Rules) (c : Card) : Option ObjectType := r.type? c.type
+
+/-- カードのパラメータの値 -/
+def Card.param? (c : Card) (id : String) : Option Int := (c.params.find? (·.param == id)).map (·.value)
+
+/-- 型の、役割 `role` のパラメータ -/
+def ObjectType.paramOf? (t : ObjectType) (role : ParamRole) : Option ParamDef := t.params.find? (·.role == role)
+
+/-- カードの、役割 `role` のパラメータの値（例：攻撃力） -/
+def Rules.roleValue? (r : Rules) (c : Card) (role : ParamRole) : Option Int := do
+  let t ← r.typeOf? c
+  let p ← t.paramOf? role
+  c.param? p.name.id
+
+/-! ## 形式の検査 -/
+
+/-- リストの重複した要素 -/
+def dups [BEq α] (l : List α) : List α :=
+  (l.filter fun a => l.count a > 1).eraseDups
+
+/-- 重複がなければ空、あれば重複した要素を並べた1つの問題 -/
+def nodupCheck (what : String) (l : List String) : List String :=
+  if l.Nodup then [] else [s!"{what}が重複しています：{"・".intercalate (dups l)}"]
+
+/-- 名前の検査：物理名と表示名が空でない -/
+def Name.check (what : String) (n : Name) : List String :=
+  (if n.id.isEmpty then [s!"{what}の物理名が空です"] else []) ++
+  (if n.label.isEmpty then [s!"{what}「{n.id}」の表示名が空です"] else [])
+
+/-- 集合の検査：名前と、要素の名前。要素の物理名は重ならない -/
+def Enum.check (e : Enum) : List String :=
+  e.name.check "集合" ++
+  e.values.flatMap (·.check s!"集合「{e.name.id}」の要素") ++
+  nodupCheck s!"集合「{e.name.id}」の要素の物理名" (e.values.map (·.id))
+
+/-- 必ずある要素の検査 -/
+def requiredCheck (r : Rules) (ev : String × String) : List String :=
+  if r.hasB ev.1 ev.2 then []
+  else if r.enums.any (·.name.id == ev.1) then [s!"ルール：集合「{ev.1}」に必ずある要素「{ev.2}」がありません"]
+  else [s!"ルール：必ずある集合「{ev.1}」がありません（要素「{ev.2}」が必要です）"]
+
+/-- 役割 `role` のパラメータの数 -/
+def ObjectType.roleCount (t : ObjectType) (role : ParamRole) : Nat := (t.params.filter (·.role == role)).length
+
+/-- オブジェクトの型の検査 -/
+def ObjectType.check (r : Rules) (t : ObjectType) : List String :=
+  let w := s!"オブジェクトの型「{t.name.id}」"
+  t.name.check "オブジェクトの型" ++
+  (if r.hasB Builtin.cardKind t.kind then [] else [s!"{w}：カードの種類「{t.kind}」は集合「{Builtin.cardKind}」にありません"]) ++
+  (t.enums.filter fun e => e == Builtin.cardKind || !r.enums.any (·.name.id == e)).map
+    (s!"{w}：集合「{·}」はルールにないか、カードの種類です") ++
+  nodupCheck s!"{w}の集合" t.enums ++
+  t.params.flatMap (·.name.check s!"{w}のパラメータ") ++
+  nodupCheck s!"{w}のパラメータの物理名" (t.params.map (·.name.id)) ++
+  (if t.kind == Builtin.unit then
+    (if t.roleCount .attack = 1 then [] else [s!"{w}：ユニットの型は、攻撃力の役割のパラメータをちょうど1つ持ちます"]) ++
+    (if t.roleCount .defense = 1 then [] else [s!"{w}：ユニットの型は、守備力の役割のパラメータをちょうど1つ持ちます"])
+  else
+    (if t.roleCount .attack + t.roleCount .defense = 0 then [] else
+      [s!"{w}：攻撃力・守備力の役割のパラメータは、ユニットの型だけが持てます"]))
+
+def Rules.check (r : Rules) : List String :=
+  (if Builtin.minDeckSize ≤ r.deckSize then [] else
+    [s!"ルール：デッキの枚数（{r.deckSize}枚）は {Builtin.minDeckSize} 枚以上にしてください"]) ++
+  r.enums.flatMap Enum.check ++
+  nodupCheck "ルール：集合の物理名" (r.enums.map (·.name.id)) ++
+  Builtin.required.flatMap (requiredCheck r) ++
+  r.types.flatMap (·.check r) ++
+  nodupCheck "ルール：オブジェクトの型の物理名" (r.types.map (·.name.id)) ++
+  r.playerParams.flatMap (·.name.check "プレイヤーのパラメータ") ++
+  nodupCheck "ルール：プレイヤーのパラメータの物理名" (r.playerParams.map (·.name.id)) ++
+  (if (r.playerParams.filter (·.role == .life)).length ≤ 1 then [] else
+    ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"])
+
+/-- カードの検査：型があり、型の集合とパラメータの値を、型に書いた順に持つ -/
+def Card.check (r : Rules) (c : Card) : List String :=
+  let w := s!"カード「{c.name.id}」"
+  c.name.check "カード" ++
+  match r.typeOf? c with
+  | none => [s!"{w}：オブジェクトの型「{c.type}」はルールにありません"]
+  | some t =>
+    (if c.values.map (·.enum) == t.enums then [] else
+      [s!"{w}：集合の値は、型「{t.name.id}」の集合（{"・".intercalate t.enums}）を順に持ちます"]) ++
+    (c.values.filter fun v => !r.hasB v.enum v.value).map
+      (fun v => s!"{w}：「{v.value}」は集合「{v.enum}」の要素ではありません") ++
+    (if c.params.map (·.param) == t.params.map (·.name.id) then [] else
+      [s!"{w}：パラメータの値は、型「{t.name.id}」のパラメータ（{"・".intercalate (t.params.map (·.name.id))}）を順に持ちます"])
+
+def Game.check (g : Game) : List String :=
+  (if g.version = currentVersion then [] else
+    [s!"中間表現の版 {g.version} には対応していません（対応は {currentVersion}）"]) ++
+  g.rules.check ++
+  nodupCheck "カードの物理名" (g.cards.map (·.name.id)) ++
+  g.cards.flatMap (·.check g.rules)
+
+/-- 形式の検査を通ったルール -/
+def Rules.WellFormed (r : Rules) : Prop := r.check = []
+
+instance (r : Rules) : Decidable r.WellFormed := inferInstanceAs (Decidable (_ = _))
+
+/-- 中間表現として意味が通る -/
+def Game.WellFormed (g : Game) : Prop := g.check = []
+
+instance (g : Game) : Decidable g.WellFormed := inferInstanceAs (Decidable (_ = _))
+
+/-- JSON を読み、形式の検査をする -/
+def Game.parse (s : String) : Except String Game := do
+  let g : Game ← fromJson? (← Json.parse s)
+  match g.check with
+  | [] => pure g
+  | es => throw ("\n".intercalate es)
+
+end CardGen.Next
