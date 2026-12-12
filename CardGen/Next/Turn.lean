@@ -110,6 +110,8 @@ structure TurnInfo where
   stack : List StackItem := []
   /-- 誘発して、解決を待っている効果（入った順） -/
   pending : List Pending := []
+  /-- このターンの始めに、ターンプレイヤーが引くべきカードがデッキになかった（負け） -/
+  decked : Bool := false
 deriving Repr, DecidableEq
 
 /-- ターンのある対戦の状態 -/
@@ -259,7 +261,8 @@ def Match.enter (r : Rules) (m : Match) : Match :=
   match r.turn[m.turn.phase]? with
   | some ph =>
     let os := (ph.atStart.filter (·.cond.holds m.turn)).flatMap fun a => (a.kind.ops? r m.g m.turn.tp none).getD []
-    Match.finish r { m with g := Op.applyAll os m.g } [.sequenceStart m.turn.tp ph.seq]
+    let t : TurnInfo := { m.turn with decked := m.turn.decked || decide ((m.g m.turn.tp).deck.length < os.length) }
+    Match.finish r { g := Op.applyAll os m.g, turn := t } [.sequenceStart m.turn.tp ph.seq]
   | none => m
 
 /-- 対戦の始め：デッキ `decks`、先攻 `first`。どちらも初期手札を引き、先攻の最初のシーケンスに入る -/
@@ -497,11 +500,19 @@ def Match.trigger? (r : Rules) (m : Match) (i : Nat) (skip : Bool) (target : Opt
         some (Match.finish r { g := x.1, turn := m.turn.dropPending i } x.2)
       else none
 
+/-- 対戦が終わっている：どちらかのライフ（ライフの役割のパラメータ）が0以下か、ターンの始めにターンプレイヤーが
+引くべきカードがデッキになかった -/
+def Match.over (r : Rules) (m : Match) : Bool :=
+  m.turn.decked ||
+    match r.lifeParam? with
+    | some id => decide ((m.g true).param id ≤ 0) || decide ((m.g false).param id ≤ 0)
+    | none => false
+
 /-- 1つの手を指したあとの対戦（指せない手なら `none`）。誘発の待ちがある間は、その解決しかできない -/
 def Match.step? (r : Rules) (m : Match) : Move → Option Match
-  | .trigger i skip target picks => m.trigger? r i skip target picks
+  | .trigger i skip target picks => if m.over r then none else m.trigger? r i skip target picks
   | mv =>
-    if !m.turn.pending.isEmpty then none else
+    if m.over r || !m.turn.pending.isEmpty then none else
     match mv with
     | .basic i o => m.basic? r i o
     | .attack i k t => m.declare? r i k t
@@ -586,7 +597,7 @@ theorem TurnInfo.canUse_allows {t : TurnInfo} {a : BasicAction} (h : t.canUse a 
 def Pending.OK (x : Pending) : Prop := (x.card.triggered? x.eff).isSome
 
 /-- ターンの情報の不変条件 -/
-def TurnOK (r : Rules) (t : TurnInfo) : Prop := UsesOK r t ∧ t.attacked.Nodup ∧ ∀ x ∈ t.pending, x.OK
+def TurnOK (r : Rules) (t : TurnInfo) : Prop := (r.WellFormed → UsesOK r t) ∧ t.attacked.Nodup ∧ ∀ x ∈ t.pending, x.OK
 
 /-- 1つの手で守られること -/
 def Good (r : Rules) (m m' : Match) : Prop := Flows m.g m'.g ∧ (TurnOK r m.turn → TurnOK r m'.turn)
@@ -596,9 +607,9 @@ theorem Good.same {r : Rules} {m m' : Match} (hf : Flows m.g m'.g) (h1 : m'.turn
     (h2 : m'.turn.seqUses = m.turn.seqUses) (h3 : m'.turn.attacked = m.turn.attacked)
     (h4 : ∀ x ∈ m'.turn.pending, x ∈ m.turn.pending) : Good r m m' := by
   refine ⟨hf, fun ⟨hu, ha, hp⟩ => ⟨?_, h3 ▸ ha, fun x hx => hp x (h4 x hx)⟩⟩
-  intro a hb n
+  intro wf a hb n
   rw [h1, h2]
-  exact hu a hb n
+  exact hu wf a hb n
 
 theorem Good.trans {r : Rules} {m m' m'' : Match} (h₁ : Good r m m') (h₂ : Good r m' m'') : Good r m m'' :=
   ⟨h₁.1.trans h₂.1, fun h => h₂.2 (h₁.2 h)⟩
@@ -661,7 +672,7 @@ theorem Match.duelResult_flows (r : Rules) (m : Match) (atk : Attack) : Flows m.
       · exact Flows.refl _
       · rw [Op.applyAllEv_fst]; exact Op.applyAll_flows _ _
 
-theorem Match.basic?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {i : Nat} {o : Option Op}
+theorem Match.basic?_good {r : Rules} {m m' : Match} {i : Nat} {o : Option Op}
     (h : m.basic? r i o = some m') : Good r m m' := by
   unfold basic? at h
   split at h; · simp at h
@@ -672,11 +683,11 @@ theorem Match.basic?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {i : Na
     · cases h
       refine Good.finish ⟨by rw [Op.applyAllEv_fst]; exact Op.applyAll_flows _ _, fun ⟨hu, hat, hp⟩ => ?_⟩
       simp only [Bool.and_eq_true] at hc
-      exact ⟨hu.use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hc.1) _ rfl rfl, hat, hp⟩
+      exact ⟨fun wf => (hu wf).use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hc.1) _ rfl rfl, hat, hp⟩
     · simp at h
   · simp at h
 
-theorem Match.declare?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {i k : Nat} {t : Option Nat}
+theorem Match.declare?_good {r : Rules} {m m' : Match} {i k : Nat} {t : Option Nat}
     (h : m.declare? r i k t = some m') : Good r m m' := by
   unfold declare? at h
   split at h
@@ -687,7 +698,7 @@ theorem Match.declare?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {i k 
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
       obtain ⟨⟨⟨⟨⟨⟨⟨-, hcan⟩, -⟩, -⟩, -⟩, hnot⟩, -⟩, -⟩ := hc
       refine Good.finish ⟨Op.applyAll_flows _ _, fun ⟨hu, hat, hp⟩ => ?_⟩
-      refine ⟨hu.use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hcan) _ rfl rfl, ?_, hp⟩
+      refine ⟨fun wf => (hu wf).use wf (Match.action?_mem ha) (TurnInfo.canUse_allows hcan) _ rfl rfl, ?_, hp⟩
       exact List.nodup_cons.2 ⟨by simpa using hnot, hat⟩
     · simp at h
   · simp at h
@@ -765,10 +776,10 @@ theorem Match.advance?_good {r : Rules} {m m' : Match} (h : m.advance? r = some 
   · split at h
     · cases h
       refine Good.trans ?_ (Match.enter_good r _)
-      refine ⟨Flows.refl _, fun ⟨hu, hat, hp⟩ => ⟨fun a ha n => ⟨(hu a ha n).1, fun _ => by simp⟩, hat, hp⟩⟩
+      refine ⟨Flows.refl _, fun ⟨hu, hat, hp⟩ => ⟨fun wf a ha n => ⟨(hu wf a ha n).1, fun _ => by simp⟩, hat, hp⟩⟩
     · cases h
       refine Good.trans ?_ (Match.enter_good r _)
-      exact ⟨Op.applyAll_flows _ _, fun _ => ⟨usesOK_empty r _ rfl rfl, List.nodup_nil, fun _ h => by simp at h⟩⟩
+      exact ⟨Op.applyAll_flows _ _, fun _ => ⟨fun _ => usesOK_empty r _ rfl rfl, List.nodup_nil, fun _ h => by simp at h⟩⟩
   · simp at h
 
 theorem Match.activate?_good {r : Rules} {m m' : Match} {p : PlayerId} {k e : Nat} {target : Option (PlayerId × Nat)}
@@ -803,18 +814,21 @@ theorem Match.trigger?_good {r : Rules} {m m' : Match} {i : Nat} {skip : Bool} {
         rw [resolveActsEv_fst]; exact resolveActs_flows _ _ _ _ _
       · simp at h
 
-theorem Match.step?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {mv : Move}
+theorem Match.step?_good {r : Rules} {m m' : Match} {mv : Move}
     (h : m.step? r mv = some m') : Good r m m' := by
   cases mv with
-  | trigger i skip target picks => exact Match.trigger?_good h
+  | trigger i skip target picks =>
+    simp only [step?] at h
+    split at h; · simp at h
+    exact Match.trigger?_good h
   | basic i o =>
     simp only [step?] at h
     split at h; · simp at h
-    exact Match.basic?_good wf h
+    exact Match.basic?_good h
   | attack i k t =>
     simp only [step?] at h
     split at h; · simp at h
-    exact Match.declare?_good wf h
+    exact Match.declare?_good h
   | block js =>
     simp only [step?] at h
     split at h; · simp at h
@@ -843,7 +857,7 @@ theorem Match.step?_good {r : Rules} (wf : r.WellFormed) {m m' : Match} {mv : Mo
 /-- 対戦の始めの盤面（初期手札を引く前） -/
 def Rules.initial (r : Rules) (decks : PlayerId → List Card) : State := State.mk' fun q => r.startState (decks q)
 
-theorem TReachable.good {r : Rules} (wf : r.WellFormed) {decks : PlayerId → List Card} {first : PlayerId} {m : Match}
+theorem TReachable.good {r : Rules} {decks : PlayerId → List Card} {first : PlayerId} {m : Match}
     (h : TReachable r decks first m) : Flows (r.initial decks) m.g ∧ TurnOK r m.turn := by
   induction h with
   | start =>
@@ -853,44 +867,38 @@ theorem TReachable.good {r : Rules} (wf : r.WellFormed) {decks : PlayerId → Li
       Good.same (Op.applyAll_flows _ _) rfl rfl rfl (fun _ h => h)
     have h0 : Good r ⟨r.initial decks, { tp := first, prio := first }⟩ (Match.start r decks first) :=
       h1.trans (Match.enter_good r _)
-    exact ⟨h0.1, h0.2 ⟨usesOK_empty r _ rfl rfl, List.nodup_nil, fun _ h => by simp at h⟩⟩
+    exact ⟨h0.1, h0.2 ⟨fun _ => usesOK_empty r _ rfl rfl, List.nodup_nil, fun _ h => by simp at h⟩⟩
   | step _ hs ih =>
-    have := Match.step?_good wf hs
+    have := Match.step?_good hs
     exact ⟨ih.1.trans this.1, this.2 ih.2⟩
 
 /-! ## 性質 -/
 
 /-- 対戦のどの盤面でも、各プレイヤーのカードすべては、開始時のデッキの並べ替え -/
-theorem TReachable.cards_perm {r : Rules} (wf : r.WellFormed) {decks : PlayerId → List Card} {first : PlayerId}
+theorem TReachable.cards_perm {r : Rules} {decks : PlayerId → List Card} {first : PlayerId}
     {m : Match} (h : TReachable r decks first m) (q : PlayerId) : (m.g q).cards.Perm (decks q) := by
-  have := ((h.good wf).1 q).1
+  have := (h.good.1 q).1
   simpa [Rules.initial, Rules.startState, PState.cards] using this
 
-/-- 対戦のどの盤面でも、デッキは開始時のデッキの後ろの部分（上から引かれるだけ） -/
-theorem TReachable.deck_suffix {r : Rules} (wf : r.WellFormed) {decks : PlayerId → List Card} {first : PlayerId}
-    {m : Match} (h : TReachable r decks first m) (q : PlayerId) : (m.g q).deck <:+ decks q := by
-  have := ((h.good wf).1 q).2.2
-  simpa [Rules.initial, Rules.startState] using this
-
 /-- 1つの手の前後で、墓地は後ろに足されるだけ -/
-theorem Match.step?_grave_prefix {r : Rules} (wf : r.WellFormed) {m m' : Match} {mv : Move}
+theorem Match.step?_grave_prefix {r : Rules} {m m' : Match} {mv : Move}
     (h : m.step? r mv = some m') (q : PlayerId) : (m.g q).grave <+: (m'.g q).grave :=
-  ((Match.step?_good wf h).1 q).2.1
+  ((Match.step?_good h).1 q).2.1
 
 /-- どの基本アクションも、決めた回数を超えて実行されない（ターンで数えるものも、シーケンスで数えるものも） -/
 theorem TReachable.uses_le {r : Rules} (wf : r.WellFormed) {decks : PlayerId → List Card} {first : PlayerId}
-    {m : Match} (h : TReachable r decks first m) : UsesOK r m.turn := (h.good wf).2.1
+    {m : Match} (h : TReachable r decks first m) : UsesOK r m.turn := h.good.2.1 wf
 
 /-- どのユニットも、1ターンに2回は攻撃しない -/
-theorem TReachable.attacked_nodup {r : Rules} (wf : r.WellFormed) {decks : PlayerId → List Card} {first : PlayerId}
-    {m : Match} (h : TReachable r decks first m) : m.turn.attacked.Nodup := (h.good wf).2.2.1
+theorem TReachable.attacked_nodup {r : Rules} {decks : PlayerId → List Card} {first : PlayerId}
+    {m : Match} (h : TReachable r decks first m) : m.turn.attacked.Nodup := h.good.2.2.1
 
 /-- 待ちに入るのは、カードの誘発する効果だけ（今の版の `pending_triggered`） -/
-theorem TReachable.pending_triggered {r : Rules} (wf : r.WellFormed) {decks : PlayerId → List Card}
+theorem TReachable.pending_triggered {r : Rules} {decks : PlayerId → List Card}
     {first : PlayerId} {m : Match} (h : TReachable r decks first m) :
     ∀ x ∈ m.turn.pending, ∃ on opt cost acts, x.card.triggered? x.eff = some (on, opt, cost, acts) := by
   intro x hx
-  have := (h.good wf).2.2.2 x hx
+  have := h.good.2.2.2 x hx
   simp only [Pending.OK] at this
   cases hc : x.card.triggered? x.eff with
   | none => simp [hc] at this
@@ -948,5 +956,135 @@ theorem Match.advance_prio {r : Rules} {m m' : Match} (h : m.step? r .advance = 
     simp only [Bool.and_eq_true] at hc
     exact TurnInfo.open_prio hc.1
   · simp at h
+
+/-! ## ゲームの終わりと、ターンの終わり -/
+
+/-- 対戦が終わったら、どの手も指せない（今の版の `step?_over`） -/
+theorem Match.step?_over {r : Rules} {m : Match} (h : m.over r = true) (mv : Move) : m.step? r mv = none := by
+  cases mv <;> simp [step?, h]
+
+def Op.isDraw : Op → Bool
+  | .draw _ => true
+  | _ => false
+
+theorem Op.run_draw_field (p : PlayerId) (s : PState) : (Op.run (.draw p) s).field = s.field := by
+  simp only [Op.run]; split <;> rfl
+
+theorem Op.run_draw_deck (p : PlayerId) (s : PState) : (Op.run (.draw p) s).deck = s.deck.tail := by
+  simp only [Op.run]; split <;> simp_all
+
+theorem Op.applyAll_cons (o : Op) (os : List Op) (g : State) : Op.applyAll (o :: os) g = Op.applyAll os (o.apply g) := rfl
+
+theorem Op.applyAll_append (as bs : List Op) (g : State) :
+    Op.applyAll (as ++ bs) g = Op.applyAll bs (Op.applyAll as g) := by
+  simp [Op.applyAll, List.foldl_append]
+
+/-- ドローだけの列は、フィールドを変えない -/
+theorem Op.applyAll_draws_field {os : List Op} (h : ∀ o ∈ os, o.isDraw = true) (g : State) (q : PlayerId) :
+    (Op.applyAll os g q).field = (g q).field := by
+  induction os generalizing g with
+  | nil => rfl
+  | cons o os ih =>
+    rw [Op.applyAll_cons, ih (fun o' ho' => h o' (List.mem_cons_of_mem _ ho'))]
+    have ho := h o (List.mem_cons_self ..)
+    cases o <;> simp [Op.isDraw] at ho
+    rcases Op.apply_at (.draw _) g q with he | he <;> rw [he]
+    exact Op.run_draw_field _ _
+
+/-- 引数なしで行える基本アクションは、ドローだけ -/
+theorem BasicKind.ops?_none_draws (r : Rules) (g : State) (p : PlayerId) (k : BasicKind) :
+    ∀ o ∈ (k.ops? r g p none).getD [], o.isDraw = true := by
+  intro o ho
+  cases k <;> simp [BasicKind.ops?] at ho
+  rw [ho.2]; rfl
+
+theorem Match.enter_tp (r : Rules) (m : Match) : (Match.enter r m).turn.tp = m.turn.tp := by
+  unfold enter; split <;> rfl
+
+theorem Match.enter_field (r : Rules) (m : Match) (q : PlayerId) : ((Match.enter r m).g q).field = (m.g q).field := by
+  unfold enter
+  split
+  · rw [Match.finish_g]
+    apply Op.applyAll_draws_field
+    intro o ho
+    simp only [List.mem_flatMap] at ho
+    obtain ⟨a, -, ha⟩ := ho
+    exact BasicKind.ops?_none_draws r m.g m.turn.tp a.kind o ha
+  · rfl
+
+/-- ターンが終わると、どのカードのダメージと一時的な補正も消えている（今の版の `endTurn_clean`） -/
+theorem Match.endTurn_clean {r : Rules} {m m' : Match} (h : m.step? r .advance = some m')
+    (htp : m'.turn.tp ≠ m.turn.tp) : ∀ q, ∀ sl ∈ (m'.g q).field, sl.damage = 0 ∧ sl.bonus = [] := by
+  simp only [step?] at h
+  split at h; · simp at h
+  unfold advance? at h
+  split at h; · simp at h
+  split at h
+  · split at h
+    · cases h; rw [Match.enter_tp] at htp; exact absurd rfl htp
+    · cases h
+      intro q sl hsl
+      rw [Match.enter_field] at hsl
+      simp only [Op.applyAll_cons, Op.applyAll] at hsl
+      cases q
+      · simp [Op.apply, Op.player, State.set, Op.run, State.of, State.get] at hsl
+        obtain ⟨a, -, rfl⟩ := hsl; exact ⟨rfl, rfl⟩
+      · simp [Op.apply, Op.player, State.set, Op.run, State.of, State.get] at hsl
+        obtain ⟨a, -, rfl⟩ := hsl; exact ⟨rfl, rfl⟩
+  · simp at h
+
+/-- シーケンスを進める（ターンを終える）とき、終わりの基本アクションの手札の上限は満たされている
+（今の版の `endTurn_hand`） -/
+theorem Match.advance_hand {r : Rules} {m m' : Match} (h : m.step? r .advance = some m') {ph : Phase}
+    (hph : r.turn[m.turn.phase]? = some ph) : ∀ a ∈ ph.atEnd, ∀ n, a.kind = .discardTo n →
+      (m.g m.turn.tp).hand.length ≤ n := by
+  intro a ha n hk
+  simp only [step?] at h
+  split at h; · simp at h
+  unfold advance? at h
+  rw [hph] at h
+  simp only at h
+  split at h
+  · rename_i hc
+    simp only [Bool.and_eq_true, List.all_eq_true] at hc
+    have := hc.2 a ha
+    rw [hk] at this
+    simpa [BasicKind.done] using this
+  · simp at h
+
+/-! ## デッキ -/
+
+theorem Op.applyAll_draws_deck (n : Nat) (p q : PlayerId) (g : State) :
+    (Op.applyAll (List.replicate n (.draw p)) g q).deck = if q = p then (g q).deck.drop n else (g q).deck := by
+  induction n generalizing g with
+  | zero => simp [Op.applyAll]
+  | succ n ih =>
+    rw [List.replicate_succ, Op.applyAll_cons, ih]
+    by_cases hq : q = p
+    · subst hq
+      simp only [Op.apply, Op.player, State.set_same, ↓reduceIte, Op.run_draw_deck, List.drop_tail]
+    · simp [hq, Op.apply, Op.player, State.set_other _ _ hq]
+
+/-- 初期手札を引いたあとの盤面 -/
+def Rules.drawn (r : Rules) (decks : PlayerId → List Card) : State :=
+  Op.applyAll (List.replicate r.handSize (.draw true) ++ List.replicate r.handSize (.draw false)) (r.initial decks)
+
+theorem Rules.drawn_deck (r : Rules) (decks : PlayerId → List Card) (q : PlayerId) :
+    (r.drawn decks q).deck = (decks q).drop r.handSize := by
+  unfold drawn
+  rw [Op.applyAll_append, Op.applyAll_draws_deck, Op.applyAll_draws_deck]
+  cases q <;> simp [Rules.initial, Rules.startState]
+
+theorem TReachable.flows_drawn {r : Rules} {decks : PlayerId → List Card} {first : PlayerId} {m : Match}
+    (h : TReachable r decks first m) : Flows (r.drawn decks) m.g := by
+  induction h with
+  | start => exact (Match.enter_good r _).1
+  | step _ hs ih => exact ih.trans (Match.step?_good hs).1
+
+/-- 対戦のどの盤面でも、デッキは、開始時のデッキから初期手札を引いた残りの後ろの部分（今の版の `deck_suffix`） -/
+theorem TReachable.deck_suffix {r : Rules} {decks : PlayerId → List Card} {first : PlayerId} {m : Match}
+    (h : TReachable r decks first m) (q : PlayerId) : (m.g q).deck <:+ (decks q).drop r.handSize := by
+  have := (h.flows_drawn q).2.2
+  rwa [Rules.drawn_deck] at this
 
 end CardGen.Next
