@@ -96,6 +96,10 @@ structure ObjectType where
   /-- カードの種類以外に持つ集合（物理名。例：属性・種族） -/
   enums : List String := []
   params : List ParamDef := []
+  /-- いつでも発動できる（速攻魔法・罠・MTG のインスタント）：相手のターンでも、スタックの上や攻撃の途中でも発動できる -/
+  anytime : Bool := false
+  /-- 発動する効果を解決したら、そのカードを墓地へ送る（通常魔法など） -/
+  consumed : Bool := false
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- プレイヤーのパラメータの役割 -/
@@ -204,11 +208,14 @@ inductive Event
   | sentToGrave (sel : Selector)
   /-- 持ち主のターンの、シーケンス `seq`（物理名）の始め -/
   | sequenceStart (seq : String)
+  /-- 範囲に合うユニットが攻撃を宣言したとき（攻撃するユニットの側から見る） -/
+  | attackDeclared (sel : Selector)
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- カードの効果。発動条件・コスト・効果解決時の動作（インタラクションと引数の決め方の列）を持つ -/
 inductive Effect
-  /-- 発動する効果。`when` があれば、その出来事が起きたときにだけ発動できる（段階 5） -/
+  /-- 発動する効果。`when` があれば、その出来事が起きているときにだけ発動できる（今は攻撃の宣言だけ。
+  攻撃の途中で、攻撃するユニットが範囲に合うとき） -/
   | activated (when : Option Event) (cost : List Act) (acts : List Act)
   /-- 誘発する効果。`optional` なら持ち主は行わないことも選べる（「〜できる」） -/
   | triggered (on : Event) (optional : Bool) (cost : List Act) (acts : List Act)
@@ -565,7 +572,7 @@ def Act.check (r : Rules) (w : String) : Act → List String
   | .draw .. | .discard => []
 
 def Event.check (r : Rules) (w : String) : Event → List String
-  | .summoned s | .sentToGrave s => s.check r w
+  | .summoned s | .sentToGrave s | .attackDeclared s => s.check r w
   | .sequenceStart q =>
     if r.hasB Builtin.sequence q then [] else [s!"{w}：シーケンス「{q}」はルールにありません"]
 
@@ -576,7 +583,10 @@ def Act.targets : Act → Bool
 
 def Effect.check (r : Rules) (w : String) : Effect → List String
   | .activated e cost acts =>
-    (match e with | some e => e.check r w | none => []) ++ (cost ++ acts).flatMap (·.check r w) ++
+    (match e with
+      | some (.attackDeclared s) => s.check r w
+      | some _ => [s!"{w}：発動する効果の発動条件にできるのは、攻撃の宣言だけです"]
+      | none => []) ++ (cost ++ acts).flatMap (·.check r w) ++
     (if (cost.filter Act.targets).isEmpty then [] else [s!"{w}：コストでは対象を選べません"]) ++
     (if (acts.filter Act.targets).length ≤ 1 then [] else [s!"{w}：対象を選ぶ範囲は、1つの効果に1つまでです"])
   | .triggered e _ cost acts =>

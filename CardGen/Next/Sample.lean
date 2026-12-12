@@ -36,8 +36,8 @@ def rules : Rules :=
       { name := ⟨"monster-card", "モンスターカード"⟩, kind := Builtin.unit, enums := ["attribute", "race"],
         params := [{ name := ⟨"level", "レベル"⟩ }, { name := ⟨"attack-power", "攻撃力"⟩, role := .attack },
           { name := ⟨"defense-power", "守備力"⟩, role := .defense }] },
-      { name := ⟨"magic-card", "魔法カード"⟩, kind := "spell" },
-      { name := ⟨"trap-card", "罠カード"⟩, kind := "trap" }],
+      { name := ⟨"magic-card", "魔法カード"⟩, kind := "spell", consumed := true },
+      { name := ⟨"trap-card", "罠カード"⟩, kind := "trap", anytime := true, consumed := true }],
     playerParams := [{ name := ⟨"life", "ライフポイント"⟩, init := 8000, role := .life }],
     zones := [
       { name := ⟨"monster-zone", "モンスターゾーン"⟩, count := 5, capacity := .one, role := .plain, onField := true,
@@ -87,8 +87,22 @@ def extraSummon : Card :=
   { name := ⟨"extra-summon", "二重召喚もどき"⟩, type := "magic-card",
     effects := [.activated none [] [.summon [Builtin.unit]]] }
 
+/-- 相手のモンスターが攻撃を宣言したとき、相手のモンスターをすべて破壊する -/
+def mirrorForce : Card :=
+  { name := ⟨"mirror-force", "聖なるバリア －ミラーフォース－もどき"⟩, type := "trap-card",
+    effects := [.activated (some (.attackDeclared { kinds := [Builtin.unit], side := .opp })) []
+      [.toGrave { kinds := [Builtin.unit], side := .opp }]] }
+
+/-- 自分のモンスターが召喚されたとき、1枚引く -/
+def drawer : Card :=
+  { name := ⟨"drawer", "召喚の使い"⟩, type := "monster-card",
+    values := [⟨"attribute", "light"⟩, ⟨"race", "warrior"⟩],
+    params := [⟨"level", 3⟩, ⟨"attack-power", 1000⟩, ⟨"defense-power", 1000⟩],
+    effects := [.triggered (.summoned { kinds := [Builtin.unit], side := .self }) false [] [.draw .self 1]] }
+
 def game : Game :=
-  { version := currentVersion, rules, cards := [darkMagician, thunderbolt, lightningVortex, fissure, hinotama, extraSummon] }
+  { version := currentVersion, rules,
+    cards := [darkMagician, thunderbolt, lightningVortex, fissure, hinotama, extraSummon, mirrorForce, drawer] }
 
 #guard game.check = []
 #guard match (fromJson? (toJson game) : Except String Game) with
@@ -166,7 +180,7 @@ def badEffects : Card :=
 /-! ## インタラクション -/
 
 /-- 対戦の始め：どちらのデッキも ブラック・マジシャン → サンダーボルト → ブラック・マジシャン -/
-def g0 : State := fun _ => rules.startState [darkMagician, thunderbolt, darkMagician]
+def g0 : State := State.mk' fun _ => rules.startState [darkMagician, thunderbolt, darkMagician]
 
 -- 2枚引いて、ブラック・マジシャンをモンスターゾーンの 2 番目のマスに表側表示で召喚する
 def g1 : State := Op.applyAll [.draw true, .draw true, .summon true darkMagician 0 2 true] g0
@@ -301,5 +315,45 @@ def mbM : Option Match := play mtgRules (Match.start mtgRules (fun _ => deck12) 
 -- 攻撃力 2500 と守備力 2100：ブロックしたユニットも攻撃したユニットも破壊される
 #guard (mbM.bind fun m => play mtgRules m [.attack 0 0 none, .pass, .pass, .block [0]]).map
   (fun m => ((m.g true).field.length, (m.g false).field.length, (m.g true).params)) == some (0, 0, [⟨"life", 8000⟩])
+
+/-! ## 効果の発動・スタック・誘発の待ち -/
+
+def deckC : List Card := [darkMagician, mirrorForce, drawer, hinotama, darkMagician] ++ deck12
+def mc : Match := Match.start rules (fun _ => deckC) true
+/-- 先攻のメインフェイズ -/
+def mainMoves : List Move := [.advance, .advance]
+
+-- 火あぶりの刑を置いて発動する。スタックがある間は進めない。両者がパスすると解決し、墓地へ送られる
+def mSpell : Option Match := play rules mc (mainMoves ++ [.basic 1 (some (.summon true hinotama 1 0 true)), .activate true 0 0 none [] []])
+#guard (mSpell.map (·.turn.stack.length)) == some 1
+#guard (mSpell.bind (·.step? rules .advance)).isNone
+#guard (mSpell.bind fun m => play rules m [.pass, .pass]).map
+  (fun m => ((m.g false).params, (m.g true).field.length, (m.g true).grave.length, m.turn.stack.length))
+  == some ([⟨"life", 7500⟩], 0, 1, 0)
+-- 相手は、魔法カードを自分のターンでないときに発動できない（いつでも発動できるのは罠カード）
+#guard (play rules mc (mainMoves ++ [.basic 1 (some (.summon true hinotama 1 0 true)), .pass,
+  .activate true 0 0 none [] []])).isNone
+
+-- 召喚の使いを召喚すると誘発し、待ちに入る。待ちの解決までほかの手は指せない。「〜できる」効果ではないので、行わないは選べない
+def mTrig : Option Match := play rules mc (mainMoves ++ [.basic 0 (some (.summon true drawer 0 0 true))])
+#guard (mTrig.map (·.turn.pending.length)) == some 1
+#guard (mTrig.bind (·.step? rules .advance)).isNone
+#guard (mTrig.bind (·.step? rules (.trigger 0 true none []))).isNone
+#guard (mTrig.bind (·.step? rules (.trigger 0 false none []))).map (fun m => ((m.g true).hand.length, m.turn.pending.length))
+  == some (5, 0)
+
+-- 後攻がミラーフォースを置き、先攻のブラック・マジシャンの直接攻撃に、発動する
+def toMirror : List Move := mainMoves ++ [.basic 0 (some (.summon true darkMagician 0 0 true)), .advance, .advance, .advance,
+  .advance,  -- 後攻のターン
+  .advance, .advance, .basic 1 (some (.summon false mirrorForce 1 0 false)), .advance, .advance, .advance, .advance,
+  .advance, .advance, .advance,  -- 先攻のバトルフェイズ
+  .attack 0 0 none, .pass]
+def mMirror : Option Match := play rules mc toMirror
+#guard (mMirror.map fun m => (m.turn.tp, m.turn.prio, m.turn.attack.isSome)) == some (true, false, true)
+-- 攻撃の途中でなければ発動できない（発動条件）。攻撃の途中なら、相手のターンでも発動できる
+#guard (play rules mc (toMirror.take 14 ++ [.advance, .pass, .activate false 0 0 none [] []])).isNone
+#guard (mMirror.bind fun m => play rules m [.activate false 0 0 none [] [], .pass, .pass, .pass, .pass]).map
+  (fun m => ((m.g true).field.length, (m.g false).params, (m.g false).field.length, (m.g false).grave.length,
+    m.turn.attack.isNone)) == some (0, [⟨"life", 8000⟩], 0, 1, true)
 
 end CardGen.Next.Sample

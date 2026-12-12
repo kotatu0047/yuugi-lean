@@ -184,4 +184,57 @@ theorem targetOK_none {r : Rules} {g : State} {src : Src} {acts : List Act} {s :
     (hs : acts.findSome? Act.targetSel? = some s) (ht : src.target = none) : targetOK r g src acts = false := by
   simp [targetOK, hs, ht]
 
+/-! ## 出来事（段階 5c）
+
+インタラクションを実行すると、出来事が起きる。誘発する効果と、発動条件のある効果は、出来事を見る。
+-/
+
+/-- 起きた出来事 -/
+inductive Ev
+  /-- `q` のカードが召喚された（置かれたあとのカード） -/
+  | summoned (q : PlayerId) (sl : Slot)
+  /-- `q` の「フィールド上」のカードが墓地へ送られた（送られる前のカード） -/
+  | sentToGrave (q : PlayerId) (sl : Slot)
+  /-- `q` のユニットが攻撃を宣言した -/
+  | attackDeclared (q : PlayerId) (sl : Slot)
+  /-- `q` のターンの、シーケンス `seq` が始まった -/
+  | sequenceStart (q : PlayerId) (seq : String)
+deriving Repr, DecidableEq
+
+/-- インタラクション `o` を盤面 `g` で実行したときに起きる出来事 -/
+def Op.events (r : Rules) (g : State) : Op → List Ev
+  | .summon q c i j up =>
+    if c ∈ (g q).hand then [.summoned q { zone := i, cell := j, card := c, faceUp := up }] else []
+  | .toGrave q ks =>
+    ((pickIdx ks (g q).field).filter (r.onFieldZone ·.zone)).map (.sentToGrave q)
+  | _ => []
+
+/-- インタラクションを順に実行し、起きた出来事を集める -/
+def Op.applyAllEv (r : Rules) : List Op → State → State × List Ev
+  | [], g => (g, [])
+  | o :: os, g =>
+    let x := Op.applyAllEv r os (o.apply g)
+    (x.1, o.events r g ++ x.2)
+
+theorem Op.applyAllEv_fst (r : Rules) (os : List Op) (g : State) :
+    (Op.applyAllEv r os g).1 = Op.applyAll os g := by
+  induction os generalizing g with
+  | nil => rfl
+  | cons o os ih => simp only [applyAllEv, applyAll, List.foldl_cons] at ih ⊢; exact ih _
+
+/-- `resolveActs` と同じ解決をし、起きた出来事を集める -/
+def resolveActsEv (r : Rules) (src : Src) : List Act → List Op → State → State × List Ev
+  | [], _, g => (g, [])
+  | a :: as, picks, g =>
+    let (os, rest) := a.ops r g src picks
+    let x := Op.applyAllEv r os g
+    let y := resolveActsEv r src as rest x.1
+    (y.1, x.2 ++ y.2)
+
+theorem resolveActsEv_fst (r : Rules) (src : Src) (acts : List Act) (picks : List Op) (g : State) :
+    (resolveActsEv r src acts picks g).1 = resolveActs r src acts picks g := by
+  induction acts generalizing picks g with
+  | nil => rfl
+  | cons a as ih => simp only [resolveActsEv, resolveActs, Op.applyAllEv_fst, ih]
+
 end CardGen.Next

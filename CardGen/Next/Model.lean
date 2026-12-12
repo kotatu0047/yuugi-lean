@@ -58,14 +58,40 @@ deriving Repr, DecidableEq
 /-- プレイヤー（`true` と `false` の2人） -/
 abbrev PlayerId := Bool
 
-/-- 対戦の状態 -/
-abbrev State := PlayerId → PState
+/-- 対戦の状態：2人分の状態（`g q` で `q` の状態を読む）。
+
+関数 `PlayerId → PState` にしないのは、実行のため：盤面を返す関数をコンパイラが引数 `q` まで取る形にするので、
+盤面を読むたびにそれまでの更新をやり直し、手の数に対して指数的に遅くなる -/
+structure State where
+  /-- `true` のプレイヤーの状態 -/
+  t : PState
+  /-- `false` のプレイヤーの状態 -/
+  f : PState
+deriving Repr, DecidableEq
+
+/-- `q` の状態 -/
+@[coe] def State.get (g : State) : PlayerId → PState
+  | true => g.t
+  | false => g.f
+
+instance : CoeFun State (fun _ => PlayerId → PState) := ⟨State.get⟩
 
 /-- 2人分の状態から盤面を作る（`true` のプレイヤーが `a`） -/
-@[noinline] def State.of (a b : PState) : State := fun q => if q then a else b
+def State.of (a b : PState) : State := ⟨a, b⟩
+
+/-- プレイヤーごとの状態から盤面を作る -/
+def State.mk' (h : PlayerId → PState) : State := ⟨h true, h false⟩
 
 @[simp] theorem State.of_true (a b : PState) : State.of a b true = a := rfl
 @[simp] theorem State.of_false (a b : PState) : State.of a b false = b := rfl
+@[simp] theorem State.mk'_get (h : PlayerId → PState) (q : PlayerId) : State.mk' h q = h q := by cases q <;> rfl
+
+/-- どちらのプレイヤーの状態も同じなら、同じ盤面 -/
+theorem State.ext' {g g' : State} (h : ∀ q, g q = g' q) : g = g' := by
+  cases g; cases g'
+  have h1 := h true; have h2 := h false
+  simp only [State.get] at h1 h2
+  subst h1; subst h2; rfl
 
 /-- `p` の状態を `s` にする -/
 def State.set (g : State) (p : PlayerId) (s : PState) : State :=
