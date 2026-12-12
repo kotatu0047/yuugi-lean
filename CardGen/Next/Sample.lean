@@ -1,4 +1,5 @@
 import CardGen.Next.WellFormed
+import CardGen.Next.Flow
 
 /-!
 # 版 12：見本と検査のテスト
@@ -25,7 +26,16 @@ def rules : Rules :=
           { name := ⟨"defense-power", "守備力"⟩, role := .defense }] },
       { name := ⟨"magic-card", "魔法カード"⟩, kind := "spell" },
       { name := ⟨"trap-card", "罠カード"⟩, kind := "trap" }],
-    playerParams := [{ name := ⟨"life", "ライフポイント"⟩, init := 8000, role := .life }] }
+    playerParams := [{ name := ⟨"life", "ライフポイント"⟩, init := 8000, role := .life }],
+    zones := [
+      { name := ⟨"monster-zone", "モンスターゾーン"⟩, count := 5, capacity := .one, role := .plain, onField := true,
+        admits := [Builtin.unit], cells := (List.range 5).map fun i => ⟨22 + i, 25⟩ },
+      { name := ⟨"spell-trap-zone", "魔法＆罠ゾーン"⟩, count := 5, capacity := .one, role := .plain, onField := true,
+        admits := ["spell", "trap"], cells := (List.range 5).map fun i => ⟨22 + i, 26⟩ },
+      { name := ⟨"deck-zone", "デッキゾーン"⟩, count := 1, capacity := .many, role := .deck, onField := false,
+        admits := [Builtin.unit, "spell", "trap"] },
+      { name := ⟨"graveyard", "墓地"⟩, count := 1, capacity := .many, role := .grave, onField := false,
+        admits := [Builtin.unit, "spell", "trap"] }] }
 
 def darkMagician : Card :=
   { name := ⟨"dark-magician", "ブラック・マジシャン"⟩, type := "monster-card",
@@ -50,7 +60,7 @@ def game : Game := { version := currentVersion, rules, cards := [darkMagician, t
 #guard ({ rules with deckSize := 9 }).check == ["ルール：デッキの枚数（9枚）は 10 枚以上にしてください"]
 -- ユニットがない（ユニットの型の種類も無効になる）
 #guard ({ rules with enums := rules.enums.map fun (e : Enum) =>
-    { e with values := e.values.filter (·.id != Builtin.unit) } }).check ==
+    { e with values := e.values.filter (·.id != Builtin.unit) } }).check.take 2 ==
   ["ルール：集合「card-kind」に必ずある要素「unit」がありません",
    "オブジェクトの型「monster-card」：カードの種類「unit」は集合「card-kind」にありません"]
 -- シーケンスの集合がない
@@ -71,6 +81,11 @@ def badSpell : ObjectType :=
   ["オブジェクトの型「s」：集合「card-kind」はルールにないか、カードの種類です",
    "オブジェクトの型「s」：集合「nothing」はルールにないか、カードの種類です",
    "オブジェクトの型「s」：攻撃力・守備力の役割のパラメータは、ユニットの型だけが持てます"]
+-- 墓地のゾーンがない・マスが重なる
+#guard ({ rules with zones := rules.zones.filter (·.role != ZoneRole.grave) }).check ==
+  ["ルール：墓地の役割のゾーンがちょうど1つ必要です（0個あります）"]
+-- 両方の側のマスが5つずつ重なる
+#guard ({ rules with zones := rules.zones.map fun (z : Zone) => { z with cells := z.cells.map fun (c : Cell) => { c with row := 25 } } }).check.length == 10
 -- ライフの役割が2つ
 #guard ({ rules with playerParams := rules.playerParams ++ [({ name := .ofId "life2", init := 1, role := .life } : PlayerParam)] }).check ==
   ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"]
@@ -93,5 +108,32 @@ def badMagician : Card :=
   ["カードの物理名が重複しています：thunderbolt"]
 -- 版が違う
 #guard ({ game with version := 11 }).check == ["中間表現の版 11 には対応していません（対応は 12）"]
+
+/-! ## インタラクション -/
+
+/-- 対戦の始め：どちらのデッキも ブラック・マジシャン → サンダーボルト → ブラック・マジシャン -/
+def g0 : State := fun _ => rules.startState [darkMagician, thunderbolt, darkMagician]
+
+-- 2枚引いて、ブラック・マジシャンをモンスターゾーンの 2 番目のマスに表側表示で召喚する
+def g1 : State := Op.applyAll [.draw true, .draw true, .summon true darkMagician 0 2 true] g0
+#guard (g1 true).hand == [thunderbolt]
+#guard (g1 true).deck == [darkMagician]
+#guard (g1 true).field.map (·.card.name.id) == ["dark-magician"]
+#guard (g1 false) == (g0 false)
+-- 召喚できるのは、そのカードの種類を置けるゾーンの、空いているマスだけ
+#guard (Op.summon true darkMagician 0 2 true).ok rules g0 == false   -- 手札にない
+#guard (Op.summon true thunderbolt 0 3 true).ok rules g1 == false    -- 魔法はモンスターゾーンに置けない
+#guard (Op.summon true thunderbolt 1 3 true).ok rules g1 == true
+#guard (Op.summon true thunderbolt 1 5 true).ok rules g1 == false    -- マスの外
+-- 相手にライフ 2500 のダメージ、そのあとカードを墓地へ送る
+def g2 : State := Op.applyAll [.addPlayer false "life" (-2500), .toGrave true [0]] g1
+#guard (g2 false).params == [⟨"life", 5500⟩]
+#guard (g2 true).field == [] && (g2 true).grave == [darkMagician]
+-- 一時的な補正とタップ、ターンの終わりに補正とダメージが消える
+def g3 : State := Op.applyAll [.addBonus true [0] "attack-power" 500, .damageCards true [0] 100,
+  .setTapped true [0] true] g1
+#guard (g3 true).field.map (·.bonus) == [[⟨"attack-power", 500⟩]]
+#guard (g3 true).field.map (fun sl => (sl.damage, sl.tapped)) == [(100, true)]
+#guard ((Op.clearTemp true).apply g3 true).field.map (fun sl => (sl.damage, sl.bonus, sl.tapped)) == [(0, [], true)]
 
 end CardGen.Next.Sample

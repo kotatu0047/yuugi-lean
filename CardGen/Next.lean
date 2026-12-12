@@ -1,4 +1,6 @@
 -- 版 12（ルール設計メモの体系）。今の版と並べて作る（実装計画.md）
 import CardGen.Next.IR
 import CardGen.Next.WellFormed
+import CardGen.Next.Model
+import CardGen.Next.Flow
 import CardGen.Next.Sample

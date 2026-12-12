@@ -11,6 +11,7 @@ import CardGen.Next.IR
   パラメータをちょうど1つずつ持ち、ほかの型はどちらも持たない
 - `Game.wf_card`：カードには型があり、型の集合とパラメータの値を、型に書いた順に持つ。集合の値はその集合の要素
 - `Game.roleValue_isSome`：ユニットのカードには、攻撃力と守備力の値がある（戦闘はこれを使う）
+- `Rules.wf_roles`：デッキと墓地の役割のゾーンは、ちょうど1つずつある
 -/
 
 namespace CardGen.Next
@@ -49,7 +50,10 @@ theorem Rules.check_parts {r : Rules} (h : r.WellFormed) :
     (∀ p ∈ r.playerParams, p.name.check "プレイヤーのパラメータ" = []) ∧
     nodupCheck "ルール：プレイヤーのパラメータの物理名" (r.playerParams.map (·.name.id)) = [] ∧
     (if (r.playerParams.filter (·.role == .life)).length ≤ 1 then [] else
-      ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"]) = [] := by
+      ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"]) = [] ∧
+    (∀ z ∈ r.zones, z.check r = []) ∧
+    nodupCheck "ルール：ゾーンの物理名" (r.zones.map (·.name.id)) = [] ∧
+    r.roleCheck = [] ∧ r.cellsCheck = [] := by
   simpa only [WellFormed, check, List.append_eq_nil_iff, List.flatMap_eq_nil_iff, and_assoc] using h
 
 theorem Rules.wf_basic {r : Rules} (h : r.WellFormed) :
@@ -60,7 +64,7 @@ theorem Rules.wf_basic {r : Rules} (h : r.WellFormed) :
     (r.types.map (·.name.id)).Nodup ∧
     (r.playerParams.map (·.name.id)).Nodup ∧
     (r.playerParams.filter (·.role == .life)).length ≤ 1 := by
-  obtain ⟨hd, he, hn, hr, -, hT, -, hP, hL⟩ := r.check_parts h
+  obtain ⟨hd, he, hn, hr, -, hT, -, hP, hL, -⟩ := r.check_parts h
   refine ⟨?_, fun ev hev => requiredCheck_eq_nil (hr ev hev), nodupCheck_eq_nil hn, fun e he' => ?_,
     nodupCheck_eq_nil hT, nodupCheck_eq_nil hP, ?_⟩
   · split at hd
@@ -110,6 +114,20 @@ theorem Rules.wf_type {r : Rules} (h : r.WellFormed) {t : ObjectType} (ht : t �
     split at hu
     · omega
     · simp at hu
+
+/-- デッキと墓地の役割のゾーンは、ちょうど1つずつある -/
+theorem Rules.wf_roles {r : Rules} (h : r.WellFormed) :
+    (r.zones.filter (·.role == .deck)).length = 1 ∧ (r.zones.filter (·.role == .grave)).length = 1 := by
+  obtain ⟨-, -, -, -, -, -, -, -, -, -, -, hr, -⟩ := r.check_parts h
+  simp only [Rules.roleCheck, List.append_eq_nil_iff] at hr
+  obtain ⟨hd, hg⟩ := hr
+  constructor
+  · split at hd
+    · assumption
+    · simp at hd
+  · split at hg
+    · assumption
+    · simp at hg
 
 theorem Game.check_parts {g : Game} (h : g.WellFormed) :
     g.rules.WellFormed ∧ (g.cards.map (·.name.id)).Nodup ∧ ∀ c ∈ g.cards, c.check g.rules = [] := by

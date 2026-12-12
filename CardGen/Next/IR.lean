@@ -13,11 +13,12 @@ import Lean.Data.Json
   ユーザーは表示名を変えられる（例：ユニットを「モンスター」「クリーチャー」と表示する）が、物理名は変えられない
 - デッキの枚数 N は 10 以上
 
-**段階 2：オブジェクトの型とパラメータ**
+**段階 2：オブジェクトの型とパラメータ、ゾーン**
 - オブジェクトの型は、カードの種類（1つ）・カードの種類以外の集合・整数のパラメータを持つ（効果は段階 4）
 - ユニットの型は、「攻撃力」「守備力」の役割のパラメータをちょうど1つずつ持つ（物理名・表示名は自由）
 - プレイヤーも整数のパラメータを持てる（例：ライフ・マナ）。「ライフ」の役割のパラメータは多くても1つ
 - カード（当面、オブジェクトはカードだけ）は、型の集合の値と、型のパラメータの値を、型に書いた順に持つ
+- ゾーンとマス目は今の版と同じ（置けるものはカードの種類で書く）。デッキと墓地の役割のゾーンは、ちょうど1つずつある
 
 形式の検査 `Game.check` は、問題をすべて日本語で返す。空なら上の決まりを満たす（`CardGen/Next/WellFormed.lean`）。
 -/
@@ -132,6 +133,53 @@ structure Card where
   params : List ParamValue := []
 deriving Repr, DecidableEq, FromJson, ToJson
 
+/-! ## ゾーンとマス目（今の版と同じ。置けるものはカードの種類で書く） -/
+
+/-- 盤面全体の縦と横のマスの数（2人分） -/
+def gridSize : Nat := 49
+
+/-- 盤面のマス目の位置（列, 行）。どちらも `gridSize` 未満 -/
+structure Cell where
+  col : Nat
+  row : Nat
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 盤面の中心について点対称の位置（相手のマス） -/
+def Cell.flip (c : Cell) : Cell := ⟨gridSize - 1 - c.col, gridSize - 1 - c.row⟩
+
+/-- 隣り合う：列か行のどちらかが同じで、もう一方が1つ違う -/
+def Cell.adjacent (a b : Cell) : Bool :=
+  (a.col == b.col && (a.row + 1 == b.row || b.row + 1 == a.row)) ||
+  (a.row == b.row && (a.col + 1 == b.col || b.col + 1 == a.col))
+
+/-- マスの容量 -/
+inductive Capacity
+  | one   -- 1枚まで（モンスターカードゾーン、魔法罠ゾーン）
+  | many  -- 何枚でも（デッキ、墓地）
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- ゾーンの役割。ゲームの手順が使うゾーンを示す（デッキと墓地のゾーンは、ちょうど1つずつある） -/
+inductive ZoneRole
+  | deck   -- ゲーム開始時にデッキを置き、ドローするゾーン
+  | grave  -- 破壊されたカードが送られるゾーン
+  | plain  -- それ以外
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- ゾーンの定義（1人分） -/
+structure Zone where
+  name : Name
+  /-- 1人あたりのマスの数 -/
+  count : Nat
+  capacity : Capacity
+  role : ZoneRole
+  /-- 「フィールド上」に数えるか（デッキ・墓地は数えない） -/
+  onField : Bool
+  /-- 置けるカードの種類（集合「カードの種類」の要素の物理名） -/
+  admits : List String
+  /-- マスの位置（`true` のプレイヤーの側。`count` 個）。空ならマス目の上にないゾーン -/
+  cells : List Cell := []
+deriving Repr, DecidableEq, FromJson, ToJson
+
 /-! ## ルールと全体 -/
 
 /-- ゲームのルール（段階が進むと増える） -/
@@ -144,6 +192,8 @@ structure Rules where
   types : List ObjectType := []
   /-- プレイヤーのパラメータ -/
   playerParams : List PlayerParam := []
+  /-- ゾーン（1人分） -/
+  zones : List Zone := []
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- 中間表現の全体 -/
@@ -230,6 +280,48 @@ def ObjectType.check (r : Rules) (t : ObjectType) : List String :=
     (if t.roleCount .attack + t.roleCount .defense = 0 then [] else
       [s!"{w}：攻撃力・守備力の役割のパラメータは、ユニットの型だけが持てます"]))
 
+/-- 集合「カードの種類」の要素の物理名 -/
+def Rules.kinds (r : Rules) : List String :=
+  ((r.enums.find? (·.name.id == Builtin.cardKind)).map fun e => e.values.map (·.id)).getD []
+
+/-- ゾーンの検査 -/
+def Zone.check (r : Rules) (z : Zone) : List String :=
+  let w := s!"ゾーン「{z.name.id}」"
+  z.name.check "ゾーン" ++
+  (if z.count = 0 then [s!"{w}：マスの数が0です"] else []) ++
+  (if z.admits.isEmpty then [s!"{w}：置けるカードの種類が空です"] else []) ++
+  (z.admits.filter (!r.kinds.contains ·)).map (s!"{w}：カードの種類「{·}」はルールにありません") ++
+  (if z.role != .plain && z.capacity != .many then
+    [s!"{w}：デッキや墓地の役割のゾーンは「何枚でも」にしてください"] else []) ++
+  (if z.role != .plain && z.count != 1 then
+    [s!"{w}：デッキや墓地の役割のゾーンはマスを1つにしてください"] else []) ++
+  (if z.role != .plain && z.onField then
+    [s!"{w}：デッキや墓地の役割のゾーンは「フィールド上」に数えないでください"] else []) ++
+  (if z.role != .plain && r.kinds.any (!z.admits.contains ·) then
+    [s!"{w}：デッキや墓地の役割のゾーンには、すべての種類のカードを置けるようにしてください"] else []) ++
+  (if z.role != .plain && !z.cells.isEmpty then
+    [s!"{w}：デッキや墓地の役割のゾーンにはマスの位置を付けないでください"] else []) ++
+  (if !z.cells.isEmpty && z.cells.length != z.count then
+    [s!"{w}：マスの位置の数（{z.cells.length}）がマスの数（{z.count}）と違います"] else []) ++
+  (z.cells.filter (fun c => !(c.col < gridSize && c.row < gridSize))).map
+    (fun c => s!"{w}：マス（{c.col}, {c.row}）が盤面（{gridSize}×{gridSize}）の外です")
+
+/-- 2人分のマスの位置すべて（盤面の外のマスは除く。それは `Zone.check` が誤りにする） -/
+def Rules.allCells (r : Rules) : List Cell :=
+  let mine := (r.zones.flatMap (·.cells)).filter fun c => c.col < gridSize && c.row < gridSize
+  mine ++ mine.map Cell.flip
+
+/-- デッキと墓地の役割のゾーンが、ちょうど1つずつある -/
+def Rules.roleCheck (r : Rules) : List String :=
+  (if (r.zones.filter (·.role == .deck)).length = 1 then [] else
+    [s!"ルール：デッキの役割のゾーンがちょうど1つ必要です（{(r.zones.filter (·.role == .deck)).length}個あります）"]) ++
+  (if (r.zones.filter (·.role == .grave)).length = 1 then [] else
+    [s!"ルール：墓地の役割のゾーンがちょうど1つ必要です（{(r.zones.filter (·.role == .grave)).length}個あります）"])
+
+/-- マスが重ならない（相手の側のマスも含む） -/
+def Rules.cellsCheck (r : Rules) : List String :=
+  (dups r.allCells).map fun c => s!"ルール：マス（{c.col}, {c.row}）が重なっています（相手の側のマスも含む）"
+
 def Rules.check (r : Rules) : List String :=
   (if Builtin.minDeckSize ≤ r.deckSize then [] else
     [s!"ルール：デッキの枚数（{r.deckSize}枚）は {Builtin.minDeckSize} 枚以上にしてください"]) ++
@@ -241,7 +333,11 @@ def Rules.check (r : Rules) : List String :=
   r.playerParams.flatMap (·.name.check "プレイヤーのパラメータ") ++
   nodupCheck "ルール：プレイヤーのパラメータの物理名" (r.playerParams.map (·.name.id)) ++
   (if (r.playerParams.filter (·.role == .life)).length ≤ 1 then [] else
-    ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"])
+    ["ルール：ライフの役割のプレイヤーのパラメータは、多くても1つです"]) ++
+  r.zones.flatMap (·.check r) ++
+  nodupCheck "ルール：ゾーンの物理名" (r.zones.map (·.name.id)) ++
+  r.roleCheck ++
+  r.cellsCheck
 
 /-- カードの検査：型があり、型の集合とパラメータの値を、型に書いた順に持つ -/
 def Card.check (r : Rules) (c : Card) : List String :=
