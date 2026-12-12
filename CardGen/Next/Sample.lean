@@ -17,6 +17,8 @@ def normalSummon : BasicAction :=
   { name := ⟨"normal-summon", "通常召喚"⟩, kind := .summon [Builtin.unit], limit := some ⟨1, .turn⟩ }
 /-- 魔法・罠カードを置く（回数の制限なし） -/
 def setSpell : BasicAction := { name := ⟨"set-spell", "魔法・罠を置く"⟩, kind := .summon ["spell", "trap"] }
+/-- バトルフェイズの攻撃（先攻の最初のターンはできない） -/
+def attackAction : BasicAction := { name := ⟨"attack", "攻撃"⟩, kind := .attack, cond := .notFirstTurn }
 /-- エンドフェイズの手札の上限 -/
 def handLimit : BasicAction := { name := ⟨"hand-limit", "手札の上限"⟩, kind := .discardTo 6 }
 
@@ -51,7 +53,7 @@ def rules : Rules :=
       { seq := Builtin.draw, atStart := [drawOne] },
       { seq := "standby" },
       { seq := Builtin.main, actions := [normalSummon, setSpell] },
-      { seq := Builtin.battle },
+      { seq := Builtin.battle, actions := [attackAction] },
       { seq := Builtin.main, actions := [normalSummon, setSpell] },
       { seq := Builtin.«end», atEnd := [handLimit] }] }
 
@@ -261,5 +263,43 @@ def m4 : Option Match := m3.bind fun m => (m.step? rules .advance)
 -- 優先権を持たないプレイヤーは進められない。両者がパスすると、ターンプレイヤーに戻る
 #guard ((m4.bind (·.step? rules .pass)).bind (·.step? rules .advance)).isNone
 #guard ((m4.bind (·.step? rules .pass)).bind (·.step? rules .pass)).map (·.turn.prio) == some false
+
+/-! ## 攻撃 -/
+
+/-- 手を順に指す（指せなければ `none`） -/
+def play (rs : Rules) (m : Match) (mvs : List Move) : Option Match :=
+  mvs.foldl (fun om mv => om.bind (·.step? rs mv)) (some m)
+
+-- 先攻はブラック・マジシャンを召喚してターンを終える。後攻も召喚して、バトルで攻撃する
+def toBattle : List Move := [.advance, .advance, .basic 0 (some (.summon true darkMagician 0 0 true)), .advance,
+  .advance, .advance, .advance,  -- 先攻のバトル・メイン2・エンドを抜けて、後攻のドロー
+  .advance, .advance, .basic 0 (some (.summon false darkMagician 0 0 true)), .advance]
+def mb : Option Match := play rules m0 toBattle
+#guard (mb.map fun m => (m.turn.tp, m.turn.phase)) == some (false, 3)
+-- 先攻の最初のターンは攻撃できない
+#guard (play rules m0 [.advance, .advance, .basic 0 (some (.summon true darkMagician 0 0 true)), .advance,
+  .attack 0 0 none]).isNone
+-- 相手にユニットがいるので直接攻撃はできない
+#guard (mb.bind (·.step? rules (.attack 0 0 none))).isNone
+-- 攻撃力が同じなので、両方とも墓地へ
+def mAtk : Option Match := (mb.bind fun m => play rules m [.attack 0 0 (some 0), .pass, .pass])
+#guard (mAtk.map fun m => ((m.g true).field.length, (m.g false).field.length, (m.g true).grave.length)) == some (0, 0, 1)
+-- 同じユニットでもう一度は攻撃できない（ユニットももういない）。攻撃の途中は進めない
+#guard ((mb.bind fun m => play rules m [.attack 0 0 (some 0), .advance])).isNone
+-- 攻撃の宣言の前に相手がパスしても、ターンプレイヤーに優先権が戻る（攻撃は起きない）
+#guard ((mb.bind fun m => play rules m [.pass, .pass])).map (·.turn.prio) == some false
+
+/-! ## MTG 式の戦闘 -/
+
+def mtgRules : Rules := { rules with combat := .block }
+def mbM : Option Match := play mtgRules (Match.start mtgRules (fun _ => deck12) true) toBattle
+-- ブロックしなければ、攻撃力のダメージ
+#guard (mbM.bind fun m => play mtgRules m [.attack 0 0 none, .pass, .pass, .block []]).map (fun m => (m.g true).params)
+  == some [⟨"life", 5500⟩]
+-- ブロックの前に、攻撃されたプレイヤー以外は動けない（ブロックするところではパスできない）
+#guard (mbM.bind fun m => play mtgRules m [.attack 0 0 none, .pass, .pass, .pass]).isNone
+-- 攻撃力 2500 と守備力 2100：ブロックしたユニットも攻撃したユニットも破壊される
+#guard (mbM.bind fun m => play mtgRules m [.attack 0 0 none, .pass, .pass, .block [0]]).map
+  (fun m => ((m.g true).field.length, (m.g false).field.length, (m.g true).params)) == some (0, 0, [⟨"life", 8000⟩])
 
 end CardGen.Next.Sample

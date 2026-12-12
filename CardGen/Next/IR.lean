@@ -287,6 +287,8 @@ inductive BasicKind
   /-- フィールドの、この種類のタップしていない表側表示のカードを1枚タップして、プレイヤーのパラメータ `param` に
   `n` を足す（土地のマナ） -/
   | tapFor (kinds : List String) (param : String) (n : Int)
+  /-- フィールドの表側表示のユニットで攻撃する（1枚につき1ターンに1回。段階 5b） -/
+  | attack
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- 回数の数え方 -/
@@ -329,6 +331,16 @@ structure Phase where
   atEnd : List BasicAction := []
 deriving Repr, DecidableEq, FromJson, ToJson
 
+/-- 戦闘のやり方 -/
+inductive CombatStyle
+  /-- 遊戯王式：攻撃する側が攻撃するユニットを選ぶ（相手にユニットがなければ直接攻撃）。攻撃力どうし、または
+  攻撃力と守備力（裏側表示）を比べる -/
+  | duel
+  /-- MTG 式：攻撃されたプレイヤーが、ブロックするユニットを選ぶ。互いに攻撃力のダメージを与え、守備力以上の
+  ダメージを受けたユニットは破壊される。ブロックされなければ、攻撃力のダメージを相手に与える -/
+  | block
+deriving Repr, DecidableEq, FromJson, ToJson
+
 /-! ## ルールと全体 -/
 
 /-- ゲームのルール（段階が進むと増える） -/
@@ -347,6 +359,10 @@ structure Rules where
   handSize : Nat := 0
   /-- 1ターンの流れ（シーケンスの並び。同じシーケンスを2回以上置ける） -/
   turn : List Phase := []
+  /-- 戦闘のやり方 -/
+  combat : CombatStyle := .duel
+  /-- 攻撃するとタップする（タップしているユニットは攻撃できない。MTG 式のブロックもタップしていないユニットだけ） -/
+  attackTaps : Bool := false
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-- 中間表現の全体 -/
@@ -493,7 +509,7 @@ def BasicAction.check (r : Rules) (w : String) (a : BasicAction) : List String :
       | none => [])
   | .tapFor ks pp _ => (ks.filter (!r.kinds.contains ·)).map (s!"{w}：カードの種類「{·}」はルールにありません") ++
     (if r.playerParams.any (·.name.id == pp) then [] else [s!"{w}：プレイヤーのパラメータ「{pp}」はルールにありません"])
-  | .draw _ | .discardTo _ => []
+  | .draw _ | .discardTo _ | .attack => []
 
 /-- 必ず行う基本アクションの種類の決まり：始めはドローだけ、終わりは手札の上限まで捨てるだけ -/
 def BasicKind.isDraw : BasicKind → Bool
