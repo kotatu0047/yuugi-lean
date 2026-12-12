@@ -20,6 +20,11 @@ import Lean.Data.Json
 - カード（当面、オブジェクトはカードだけ）は、型の集合の値と、型のパラメータの値を、型に書いた順に持つ
 - ゾーンとマス目は今の版と同じ（置けるものはカードの種類で書く）。デッキと墓地の役割のゾーンは、ちょうど1つずつある
 
+**段階 4：効果**
+- 効果＝発動条件・コスト・効果解決時の動作（インタラクションと引数の決め方の列 `Act`）
+- 範囲（`Selector`）は、カードの種類・オブジェクトの型・集合の値・陣営・表側表示・自分自身・マスの関係で選ぶ。
+  対象を選ぶ範囲は、1つの効果に1つまで。コストでは対象を選べない
+
 形式の検査 `Game.check` は、問題をすべて日本語で返す。空なら上の決まりを満たす（`CardGen/Next/WellFormed.lean`）。
 -/
 
@@ -122,6 +127,93 @@ structure ParamValue where
   value : Int
 deriving Repr, DecidableEq, FromJson, ToJson
 
+/-! ## 効果（段階 4）
+
+効果は、インタラクションと「引数の決め方」の列。範囲で決まる引数は `Selector`、発動した人が選ぶ引数
+（召喚するカードとマス・捨てるカード）は、解決するときに受け取る（`CardGen/Next/Effect.lean`）。
+-/
+
+/-- 効果の持ち主から見た陣営 -/
+inductive Side
+  | self  -- 効果の持ち主がコントロールするカード
+  | opp   -- 相手がコントロールするカード
+  | both
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 効果を持つカードのマスとの関係 -/
+inductive Near
+  | any         -- 条件なし
+  | adjacent    -- 隣のマス
+  | sameColumn  -- 同じ縦列（相手の側も含む）
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 範囲の指定。フィールドのカードのうち、すべての条件に合うものを選ぶ -/
+structure Selector where
+  /-- カードの種類（このどれか。空なら条件なし） -/
+  kinds : List String := []
+  /-- オブジェクトの型（このどれか。空なら条件なし） -/
+  types : List String := []
+  /-- 集合の値（このすべてを持つ。例：属性が闇） -/
+  values : List EnumValue := []
+  side : Side := .both
+  /-- 表側表示のカードだけを選ぶか -/
+  faceUpOnly : Bool := false
+  /-- 効果を持つカード自身を除くか -/
+  excludeSelf : Bool := false
+  /-- 効果を持つカードのマスとの関係 -/
+  near : Near := .any
+  /-- 対象を1つ選ぶ（発動するときに範囲に合うカードを1枚選び、解決するときはそのカードだけに行う） -/
+  target : Bool := false
+  /-- 「フィールド上」のゾーンのカードを選ぶか（偽なら、スタックの呪文など「フィールド上」でないゾーンのカード） -/
+  onField : Bool := true
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 効果の持ち主から見たプレイヤー -/
+inductive Who
+  | self
+  | opp
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 効果の中の、インタラクション1つと、その引数の決め方 -/
+inductive Act
+  /-- 範囲に合うカードを墓地へ送る（破壊。`onField` が偽の範囲なら打ち消し） -/
+  | toGrave (sel : Selector)
+  /-- 範囲に合うカードを手札に戻す -/
+  | toHand (sel : Selector)
+  /-- `who` がデッキから `n` 枚引く -/
+  | draw (who : Who) (n : Nat)
+  /-- `who` のパラメータ `param` に `n` を足す（ダメージ・回復・マナを得る） -/
+  | addPlayer (who : Who) (param : String) (n : Int)
+  /-- 範囲に合うカードに `n` のダメージを与える -/
+  | damageCards (sel : Selector) (n : Nat)
+  /-- 範囲に合うカードのパラメータ `param` に、ターンの終わりまで `n` を足す -/
+  | addBonus (sel : Selector) (param : String) (n : Int)
+  /-- 範囲に合うカードをタップする（`b`）・起こす（`!b`） -/
+  | setTapped (sel : Selector) (b : Bool)
+  /-- 発動した人が、手札の、この種類（空ならどれでも）のカードを1枚選び、マスを選んで召喚する -/
+  | summon (kinds : List String)
+  /-- 発動した人が、手札のカードを1枚選んで捨てる（コストに使う） -/
+  | discard
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- 誘発の条件（どれも、効果を持つカードの持ち主から見る） -/
+inductive Event
+  /-- 範囲に合うカードが召喚されたとき（召喚されたカードの側から見る） -/
+  | summoned (sel : Selector)
+  /-- 範囲に合う「フィールド上」のカードが墓地へ送られたとき（送られる前の位置で見る） -/
+  | sentToGrave (sel : Selector)
+  /-- 持ち主のターンの、シーケンス `seq`（物理名）の始め -/
+  | sequenceStart (seq : String)
+deriving Repr, DecidableEq, FromJson, ToJson
+
+/-- カードの効果。発動条件・コスト・効果解決時の動作（インタラクションと引数の決め方の列）を持つ -/
+inductive Effect
+  /-- 発動する効果。`when` があれば、その出来事が起きたときにだけ発動できる（段階 5） -/
+  | activated (when : Option Event) (cost : List Act) (acts : List Act)
+  /-- 誘発する効果。`optional` なら持ち主は行わないことも選べる（「〜できる」） -/
+  | triggered (on : Event) (optional : Bool) (cost : List Act) (acts : List Act)
+deriving Repr, DecidableEq, FromJson, ToJson
+
 /-- カード（オブジェクトの型を満たすオブジェクト） -/
 structure Card where
   name : Name
@@ -131,6 +223,7 @@ structure Card where
   values : List EnumValue := []
   /-- 型の `params` の値（型に書いた順） -/
   params : List ParamValue := []
+  effects : List Effect := []
 deriving Repr, DecidableEq, FromJson, ToJson
 
 /-! ## ゾーンとマス目（今の版と同じ。置けるものはカードの種類で書く） -/
@@ -339,6 +432,43 @@ def Rules.check (r : Rules) : List String :=
   r.roleCheck ++
   r.cellsCheck
 
+/-- オブジェクトの型のパラメータの物理名すべて -/
+def Rules.cardParams (r : Rules) : List String := r.types.flatMap fun t => t.params.map (·.name.id)
+
+def Selector.check (r : Rules) (w : String) (s : Selector) : List String :=
+  (s.kinds.filter (!r.kinds.contains ·)).map (s!"{w}：範囲のカードの種類「{·}」はルールにありません") ++
+  (s.types.filter fun t => !r.types.any (·.name.id == t)).map (s!"{w}：範囲のオブジェクトの型「{·}」はルールにありません") ++
+  (s.values.filter fun v => !r.hasB v.enum v.value).map (fun v => s!"{w}：範囲の「{v.value}」は集合「{v.enum}」の要素ではありません")
+
+def Act.check (r : Rules) (w : String) : Act → List String
+  | .toGrave s | .toHand s | .damageCards s _ | .setTapped s _ => s.check r w
+  | .addBonus s id _ => s.check r w ++
+    (if r.cardParams.contains id then [] else [s!"{w}：パラメータ「{id}」はどのオブジェクトの型にもありません"])
+  | .addPlayer _ id _ =>
+    if r.playerParams.any (·.name.id == id) then [] else [s!"{w}：プレイヤーのパラメータ「{id}」はルールにありません"]
+  | .summon ks => (ks.filter (!r.kinds.contains ·)).map (s!"{w}：召喚するカードの種類「{·}」はルールにありません")
+  | .draw .. | .discard => []
+
+def Event.check (r : Rules) (w : String) : Event → List String
+  | .summoned s | .sentToGrave s => s.check r w
+  | .sequenceStart q =>
+    if r.hasB Builtin.sequence q then [] else [s!"{w}：シーケンス「{q}」はルールにありません"]
+
+/-- 対象を選ぶ範囲を持つか -/
+def Act.targets : Act → Bool
+  | .toGrave s | .toHand s | .damageCards s _ | .setTapped s _ | .addBonus s .. => s.target
+  | _ => false
+
+def Effect.check (r : Rules) (w : String) : Effect → List String
+  | .activated e cost acts =>
+    (match e with | some e => e.check r w | none => []) ++ (cost ++ acts).flatMap (·.check r w) ++
+    (if (cost.filter Act.targets).isEmpty then [] else [s!"{w}：コストでは対象を選べません"]) ++
+    (if (acts.filter Act.targets).length ≤ 1 then [] else [s!"{w}：対象を選ぶ範囲は、1つの効果に1つまでです"])
+  | .triggered e _ cost acts =>
+    e.check r w ++ (cost ++ acts).flatMap (·.check r w) ++
+    (if (cost.filter Act.targets).isEmpty then [] else [s!"{w}：コストでは対象を選べません"]) ++
+    (if (acts.filter Act.targets).length ≤ 1 then [] else [s!"{w}：対象を選ぶ範囲は、1つの効果に1つまでです"])
+
 /-- カードの検査：型があり、型の集合とパラメータの値を、型に書いた順に持つ -/
 def Card.check (r : Rules) (c : Card) : List String :=
   let w := s!"カード「{c.name.id}」"
@@ -351,7 +481,8 @@ def Card.check (r : Rules) (c : Card) : List String :=
     (c.values.filter fun v => !r.hasB v.enum v.value).map
       (fun v => s!"{w}：「{v.value}」は集合「{v.enum}」の要素ではありません") ++
     (if c.params.map (·.param) == t.params.map (·.name.id) then [] else
-      [s!"{w}：パラメータの値は、型「{t.name.id}」のパラメータ（{"・".intercalate (t.params.map (·.name.id))}）を順に持ちます"])
+      [s!"{w}：パラメータの値は、型「{t.name.id}」のパラメータ（{"・".intercalate (t.params.map (·.name.id))}）を順に持ちます"]) ++
+    c.effects.flatMap (·.check r w)
 
 def Game.check (g : Game) : List String :=
   (if g.version = currentVersion then [] else

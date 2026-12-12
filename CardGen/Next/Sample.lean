@@ -1,5 +1,5 @@
 import CardGen.Next.WellFormed
-import CardGen.Next.Flow
+import CardGen.Next.Effect
 
 /-!
 # 版 12：見本と検査のテスト
@@ -42,9 +42,33 @@ def darkMagician : Card :=
     values := [⟨"attribute", "dark"⟩, ⟨"race", "spellcaster"⟩],
     params := [⟨"level", 7⟩, ⟨"attack-power", 2500⟩, ⟨"defense-power", 2100⟩] }
 
-def thunderbolt : Card := { name := ⟨"thunderbolt", "サンダーボルト"⟩, type := "magic-card" }
+/-- 相手のモンスターをすべて破壊する -/
+def thunderbolt : Card :=
+  { name := ⟨"thunderbolt", "サンダーボルト"⟩, type := "magic-card",
+    effects := [.activated none [] [.toGrave { kinds := [Builtin.unit], side := .opp }]] }
 
-def game : Game := { version := currentVersion, rules, cards := [darkMagician, thunderbolt] }
+/-- 手札を1枚捨てて、相手の表側表示のモンスターをすべて破壊する -/
+def lightningVortex : Card :=
+  { name := ⟨"lightning-vortex", "ライトニング・ボルテックス"⟩, type := "magic-card",
+    effects := [.activated none [.discard] [.toGrave { kinds := [Builtin.unit], side := .opp, faceUpOnly := true }]] }
+
+/-- 相手のモンスター1体を対象に、破壊する -/
+def fissure : Card :=
+  { name := ⟨"fissure", "地割れ"⟩, type := "magic-card",
+    effects := [.activated none [] [.toGrave { kinds := [Builtin.unit], side := .opp, target := true }]] }
+
+/-- 相手に 500 のダメージを与える -/
+def hinotama : Card :=
+  { name := ⟨"hinotama", "火あぶりの刑"⟩, type := "magic-card",
+    effects := [.activated none [] [.addPlayer .opp "life" (-500)]] }
+
+/-- 手札のモンスターを1体召喚する（追加の通常召喚を、その場で行う） -/
+def extraSummon : Card :=
+  { name := ⟨"extra-summon", "二重召喚もどき"⟩, type := "magic-card",
+    effects := [.activated none [] [.summon [Builtin.unit]]] }
+
+def game : Game :=
+  { version := currentVersion, rules, cards := [darkMagician, thunderbolt, lightningVortex, fissure, hinotama, extraSummon] }
 
 #guard game.check = []
 #guard match (fromJson? (toJson game) : Except String Game) with
@@ -106,6 +130,16 @@ def badMagician : Card :=
 -- カードの物理名の重複
 #guard ({ game with cards := [thunderbolt, thunderbolt] }).check ==
   ["カードの物理名が重複しています：thunderbolt"]
+-- 効果の検査：ない種類・ないパラメータ・コストで対象・対象が2つ
+def badEffects : Card :=
+  { name := .ofId "bad", type := "magic-card",
+    effects := [.activated none [.toGrave { target := true }]
+      [.toGrave { kinds := ["dragon"] }, .addPlayer .self "mana" 1, .toHand { target := true }, .toGrave { target := true }]] }
+#guard ({ game with cards := [badEffects] }).check ==
+  ["カード「bad」：範囲のカードの種類「dragon」はルールにありません",
+   "カード「bad」：プレイヤーのパラメータ「mana」はルールにありません",
+   "カード「bad」：コストでは対象を選べません",
+   "カード「bad」：対象を選ぶ範囲は、1つの効果に1つまでです"]
 -- 版が違う
 #guard ({ game with version := 11 }).check == ["中間表現の版 11 には対応していません（対応は 12）"]
 
@@ -135,5 +169,43 @@ def g3 : State := Op.applyAll [.addBonus true [0] "attack-power" 500, .damageCar
 #guard (g3 true).field.map (·.bonus) == [[⟨"attack-power", 500⟩]]
 #guard (g3 true).field.map (fun sl => (sl.damage, sl.tapped)) == [(100, true)]
 #guard ((Op.clearTemp true).apply g3 true).field.map (fun sl => (sl.damage, sl.bonus, sl.tapped)) == [(0, [], true)]
+
+/-! ## 効果の解決 -/
+
+/-- `false` のプレイヤーの盤面に、表側表示と裏側表示のブラック・マジシャンがいる -/
+def gOpp : State :=
+  Op.applyAll [.draw false, .draw false, .draw false, .summon false darkMagician 0 0 true,
+    .summon false darkMagician 0 1 false] g0
+
+def acts (c : Card) : List Act :=
+  match c.effects with
+  | .activated _ _ as :: _ => as
+  | _ => []
+
+def costs (c : Card) : List Act :=
+  match c.effects with
+  | .activated _ cs _ :: _ => cs
+  | _ => []
+
+-- サンダーボルト：相手のモンスターがすべて墓地へ
+#guard (resolveActs rules { p := true } (acts thunderbolt) [] gOpp false).field == []
+#guard (resolveActs rules { p := true } (acts thunderbolt) [] gOpp false).grave == [darkMagician, darkMagician]
+-- ライトニング・ボルテックス：表側表示のものだけ。コストは手札を1枚捨てる（選んだものが手札になければ発動できない）
+#guard (resolveActs rules { p := true } (acts lightningVortex) [] gOpp false).field.map (·.faceUp) == [false]
+#guard actsOK rules { p := true } (costs lightningVortex) [.discard true thunderbolt] (Op.applyAll [.draw true, .draw true] gOpp) == true
+#guard actsOK rules { p := true } (costs lightningVortex) [.discard true fissure] (Op.applyAll [.draw true, .draw true] gOpp) == false
+#guard actsOK rules { p := true } (costs lightningVortex) [] gOpp == false
+-- 地割れ：対象を選ばなければ発動できない。選んだ1体だけを破壊する
+#guard targetOK rules gOpp { p := true } (acts fissure) == false
+#guard targetOK rules gOpp { p := true, target := some (false, 1) } (acts fissure) == true
+#guard targetOK rules gOpp { p := true, target := some (true, 0) } (acts fissure) == false
+#guard (resolveActs rules { p := true, target := some (false, 1) } (acts fissure) [] gOpp false).field.map (·.faceUp) == [true]
+-- 火あぶりの刑：相手のライフが 500 減る
+#guard (resolveActs rules { p := true } (acts hinotama) [] gOpp false).params == [⟨"life", 7500⟩]
+-- 召喚する効果：手札のモンスターを選んで召喚する。魔法は選べない
+def gHand : State := Op.applyAll [.draw true, .draw true] g0
+#guard actsOK rules { p := true } (acts extraSummon) [.summon true darkMagician 0 0 true] gHand == true
+#guard actsOK rules { p := true } (acts extraSummon) [.summon true thunderbolt 1 0 true] gHand == false
+#guard (resolveActs rules { p := true } (acts extraSummon) [.summon true darkMagician 0 0 true] gHand true).field.length == 1
 
 end CardGen.Next.Sample

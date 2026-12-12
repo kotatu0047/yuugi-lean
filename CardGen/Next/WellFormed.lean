@@ -146,7 +146,7 @@ theorem Game.wf_card {g : Game} (h : g.WellFormed) {c : Card} (hc : c ∈ g.card
   | none => simp [ht] at hrest
   | some t =>
     simp only [ht, List.append_eq_nil_iff] at hrest
-    obtain ⟨⟨hv, hvv⟩, hp⟩ := hrest
+    obtain ⟨⟨⟨hv, hvv⟩, hp⟩, -⟩ := hrest
     refine ⟨t, rfl, List.mem_of_find?_eq_some ht, (Name.check_eq_nil hname).1, ?_, ?_, ?_⟩
     · split at hv
       · simpa using (by assumption : (c.values.map (·.enum) == t.enums) = true)

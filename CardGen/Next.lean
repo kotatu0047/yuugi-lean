@@ -3,4 +3,5 @@ import CardGen.Next.IR
 import CardGen.Next.WellFormed
 import CardGen.Next.Model
 import CardGen.Next.Flow
+import CardGen.Next.Effect
 import CardGen.Next.Sample
